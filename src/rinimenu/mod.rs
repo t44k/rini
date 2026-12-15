@@ -832,7 +832,9 @@ impl Rini {
             let stays = effects.iter().all(|e| {
                 matches!(
                     e,
-                    Effect::Action(crate::config::Action::KeepAwake(_) | crate::config::Action::Night(_))
+                    Effect::Action(
+                        crate::config::Action::KeepAwake(_) | crate::config::Action::Night(_) | crate::config::Action::Sunlight(_)
+                    )
                         | Effect::Service(_)
                         | Effect::Changed
                         | Effect::EditConfig(_)
@@ -952,15 +954,16 @@ impl State {
     }
 }
 
-/// Starts rinimenu's clock and the status worker.
-pub fn start(loop_handle: &LoopHandle<'static, State>) {
+/// Starts rinimenu's clock and the status worker (which reads the light sensor while `light`
+/// says so).
+pub fn start(loop_handle: &LoopHandle<'static, State>, light: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let inserted = loop_handle.insert_source(Timer::immediate(), |_, _, state| {
         TimeoutAction::ToDuration(state.rini.clock_tick())
     });
     if let Err(err) = inserted {
         tracing::warn!("no clock timer: {err}");
     }
-    crate::ui::sysinfo::start_worker(loop_handle);
+    crate::ui::sysinfo::start_worker(loop_handle, light);
 }
 
 #[cfg(test)]

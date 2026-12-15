@@ -49,6 +49,7 @@ still work through the usual protocols.
 | Windows by mouse: a dragged window (Mod+drag) or line between tiles follows the pointer exactly, without easing; the line between two tiles resizes both (with or without a gap: `[layout] resize_grab`), with a resize cursor, both lines where they cross; floating windows resize from just outside their edges and corners; Mod+right-drag resizes a floating window from its nearest corner or a tile by the lines beside it. Floating windows: Mod+arrows reach them (by their centres), Mod+Alt+T / Mod+Alt+Shift+T make one more or less see-through while it isn't focused (focused, it's opaque). Window rules get `opacity`, and `size` is the optimal size a window gets whenever it floats (Mod+T, dragged out) and its tile's width or height when it tiles (or when a window opens beside it); `[layout] respect_min_size` keeps tiles at least as big as their apps can get. Mod+I: the window settings view over the canvas, its rule on the left (app id and title regexes, always float, optimal size or "use the current size", opacity, pinned), every window the rule picks live on the right, saved straight into config.toml | done, unit-tested, verified headless (drags, gaps with and without, edges, opacity, focus, the view and the config it writes); the feel with a real mouse to be confirmed |
 | Input: the hub's Input page for the keyboard (several layouts, added by searching xkb's list, switched with Mod+Shift+Space and shown in the menu island; Caps Lock as the Compose key for accents; key repeat delay and speed; Num Lock at the start; the backlight's level through UPower, off after a while idle and back with the next key), the mouse and the touchpad (speed, acceleration, scroll speed and natural scrolling each for up-down and sideways, left-handed, middle click, tapping, palm rejection, how to right-click, off while a mouse is plugged in) and the devices plugged in, where one with settings of its own can go back to the general ones; changes reach libinput at once. Fans (hwmon) on the System page, with a `fans` widget | done, unit-tested, verified headless (the page, layouts, the config it writes, the backlight read from UPower); libinput changes, per-axis scrolling and the backlight keys to be confirmed on hardware |
 | Night light: warmer colours through each monitor's gamma table, by hand, from sunset to sunrise (worked out from the weather's place or `[night]` latitude and longitude), between two times or always, fading in and out; a warmth slider previewed live; per monitor; an app that sets colours itself (noctalia) goes first and night light comes back after it; the hub's Monitors page, a toolbar button and a home tile | done, unit-tested (sun times, schedules), verified headless (where there's no gamma table); the colours to be confirmed on hardware |
+| Sunlight mode: the colours inverted through each monitor's gamma table (on top of night light) so the screen stays readable in bright light; by the ambient light sensor (iio `als`, read every two seconds on the status thread while a screen is on, with on and off thresholds and a hold) or by hand until the light next changes (Mod+Shift+I, also on the lock screen); videos (content type `video`, YUV surfaces, a fullscreen video whole) and windows a rule names (`invert = false`) keep their colours, drawn inverted for the table to turn back; screenshots and screencasts get the real colours; full brightness while inverted; per monitor; the Monitors page, a toolbar button and a widget flashed under the clock | done, unit-tested (the hold, switching by hand, ramps, the sensor read from sysfs, the page); the colours and spared videos to be confirmed on hardware |
 | Touchscreens: fingers go to apps as touch (wl_touch, several at once), on the monitor the touchscreen is on (`[[input.device]] output`, else the built-in panel) and turned with it; on rini's own things (rail, menu island, toolbar, hub, launcher, tab bars) and app popup menus a finger acts as the mouse, and dragging scrolls the hub and the launcher; three-finger swipes; touch can be turned off per monitor; the pointer hides while touch is used; a touch that wakes the screens is swallowed | done, verified headless with `touch` actions and a GTK app; to be confirmed on a touchscreen |
 | Sharing screens and single windows (WebRTC in browsers, OBS) through xdg-desktop-portal-wlr: rini's own picker (`rini share-pick`, every screen and window as a live picture over the blurred screen, the last choice picked again when a browser asks twice); frames only when something changed, with their damage, in GPU buffers (dmabuf) without the compositor waiting on the GPU; a shared window keeps streaming out of sight, with the cursor over it, renegotiated when it's resized, held while the screen is locked; sandboxed (Flatpak) apps see none of the capture or window-list protocols and go through the portal | done, verified headless end to end (a private PipeWire, the portal and Chromium's getDisplayMedia: a screen and a hidden window, at 60 fps in dmabuf) |
 | Video and games: direct scanout of fullscreen windows; dmabuf feedback offering every format the GPU reads (YUV video too), with a scanout tranche for the primary plane; explicit sync (linux-drm-syncobj), FIFO presentation and timed commits (wp_fifo, wp_commit_timing), content type; variable refresh rate off, on or on demand (`[[output]] vrr = "on-demand"`: while a fullscreen window shows, or the focused window says it's a game or a video) | done; FIFO and explicit sync verified headless with vkcube, VRR to be confirmed on hardware |
@@ -221,6 +222,8 @@ Actions:
 - **Night light:** `night <on|off|toggle>` switches it by hand until its schedule next changes
   (for good with no schedule), `night auto` goes back to the schedule, `night preview <kelvin|off>`
   shows a warmth on every monitor for now.
+- **Sunlight mode:** `sunlight [on|off|toggle]` inverts the colours (or not) by hand until the
+  light next changes (alone: toggle), `sunlight auto` goes back to the light sensor.
 - **Testing:** `pointer move <x> <y>`, `pointer click [left|right|middle]` act as the mouse;
   `touch tap <x> <y>`, `touch down|move <slot> <x> <y>`, `touch up <slot>` as a touchscreen;
   `key press|release|tap <key>` as the keyboard (binds and all; key names as in binds, e.g.
@@ -246,7 +249,8 @@ in Alt+Tab, Mod+Tab and Mod+Alt+T.
 
 Mod+/ every bind in words (sorted: select, move, resize, …), Mod+Space launcher, Mod+L lock,
 Mod+N the waiting notifications under the island, Mod+Shift+N the notifications page,
-Mod+Shift+X the hub (Mod+Alt+C its home page, Mod+Z settings), Mod+1–9 switch workspaces
+Mod+Shift+X the hub (Mod+Alt+C its home page, Mod+Z settings), Mod+Shift+I sunlight mode
+(inverted colours, on the lock screen too), Mod+1–9 switch workspaces
 (Mod+Shift+1–9 move the window there, Mod+Shift+S to the scratchboard and Mod+Shift+~ to the
 console, staying where you are; Mod+Ctrl+Tab back to the last workspace), Mod+Up/Down walk the
 tiles and on through the rail's boards, Mod+PgUp/PgDn go straight to the board above or below
@@ -281,6 +285,26 @@ Monitors page, the toolbar's moon or the home tile), it stays so until the sched
 While an app holds a monitor's gamma table (wlr-gamma-control, e.g. noctalia's night light), it
 decides; rini's comes back when it lets go. It needs the DRM backend (nested and headless
 outputs have no gamma table; the Monitors page says so).
+
+Sunlight mode (`[sunlight]`) inverts the colours so the screen stays readable in bright light,
+by running each monitor's gamma table backwards, on top of night light's or a gamma client's:
+nothing extra to draw, direct scanout keeps working, and screenshots and screen sharing keep the
+real colours. With `auto` it follows the ambient light sensor (iio `als`): inverted once the light
+has stayed at `on_lux` or more for `hold` seconds, back once it has stayed at `off_lux` or less.
+The sensor is read every two seconds on the status thread that wakes for the CPU and memory
+graphs anyway (a read waits ~100 ms for the sensor hub but takes well under a millisecond of CPU),
+and only while a screen is on. Switched by hand (Mod+Shift+I, `sunlight on|off|toggle`, the
+Monitors page or the toolbar's sun; on the lock screen too), it stays so until the light next
+changes; `sunlight auto` goes back to the sensor. With `keep_video` videos keep their colours:
+surfaces that say they show video (wp_content_type: mpv and other players, whose whole window
+is spared then) and surfaces showing YUV frames (a browser's video, when it hands it over as a
+surface of its own); a fullscreen video is spared whole, black bars and all. These are drawn
+inverted for the gamma table to turn back, so they're composited rather than scanned out while
+the screen is inverted. A video drawn inside a page (most web video calls) can't be told apart:
+`[[window_rule]] invert = false` spares a whole window by its app id or title. Previews and
+thumbnails (Alt+Tab, the rail) show spared windows inverted. `max_brightness` turns the
+brightness all the way up while inverted and back after (unless it was changed in between).
+`[[output]] sunlight = false` leaves a monitor out.
 
 A touchscreen is on the monitor `[[input.device]] output` names (a connector or `desc:`, as
 `[[output]] match`), else the built-in panel, else the first; the Monitors page can move it to
@@ -373,7 +397,7 @@ xe). The log says what it got (`priority:` and `GPU context priority:`).
 
 ```sh
 rini msg board next               # any action
-rini msg windows                   # or workspaces, outputs, focused, pointer, version, theme, panel, widgets, services, clipboard, night, interactions, overlay, plugins
+rini msg windows                   # or workspaces, outputs, focused, pointer, version, theme, panel, widgets, services, clipboard, night, sunlight, interactions, overlay, plugins
 rini msg event-stream              # one JSON line per state change
 ```
 
@@ -413,6 +437,9 @@ The socket is `$XDG_RUNTIME_DIR/rini.$WAYLAND_DISPLAY.sock` (`$RINI_SOCKET` in c
 - `src/power/`: idle stages, keep-awake, the lid, lock before sleep.
 - `src/night.rs`: night light: sunrise and sunset, the white point for a temperature, the schedule
   (with fades and switching by hand) and the gamma tables it sets, behind any gamma client's.
+- `src/sunlight.rs`: sunlight mode: the light sensor's verdict (thresholds and hold), switching
+  by hand, reading the sensor from sysfs and inverting the monitors' gamma tables (the backend
+  runs whatever table is set backwards); `src/render/spared.rs` draws what it spares inverted.
 - `src/input/touch.rs`: touchscreens: which monitor each is on, touches to clients or acting as
   the mouse on rini's own things.
 - `src/theme/`: Material color roles, palettes generated from the wallpaper or an accent

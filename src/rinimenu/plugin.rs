@@ -184,6 +184,8 @@ pub struct MonitorCx {
     pub scale: f64,
     /// What night light does on it.
     pub night: Option<crate::night::OutputNight>,
+    /// What sunlight mode does on it.
+    pub sunlight: Option<crate::sunlight::OutputSunlight>,
     /// Whether touch on it is used (`[[output]] touch`).
     pub touch: bool,
     /// The touchscreens on it.
@@ -198,6 +200,20 @@ pub struct MonitorsCx {
     pub monitors: Vec<MonitorCx>,
     /// Every touchscreen, and the monitor it's on.
     pub touchscreens: Vec<(String, Option<String>)>,
+    pub sunlight: SunlightCx,
+}
+
+/// Sunlight mode, as the Monitors page, its toolbar button and its widget show it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SunlightCx {
+    /// Inverted now.
+    pub active: bool,
+    /// Switched by hand, until the light next changes.
+    pub manual: Option<bool>,
+    /// The light now in lux (two significant digits, so small changes don't redraw anything).
+    pub lux: Option<u32>,
+    /// Whether a light sensor answered (`None`: not looked yet).
+    pub sensor: Option<bool>,
 }
 
 /// What plugins see.

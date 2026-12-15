@@ -20,6 +20,7 @@ impl State {
                 | Action::Quit(_)
                 | Action::Lid(_)
                 | Action::Player(_)
+                | Action::Sunlight(_)
                 | Action::Session(SessionAction::Suspend | SessionAction::Reboot | SessionAction::PowerOff)
         );
         if lb.is_locked() && !allowed_locked {
@@ -195,6 +196,13 @@ impl State {
                         lb.night.preview = kelvin.map(|k| k.clamp(crate::config::NIGHT_MIN_K, crate::config::NIGHT_MAX_K));
                         lb.rearm_night_timer();
                     }
+                }
+            }
+            Action::Sunlight(cmd) => {
+                use crate::config::action::SunlightCmd;
+                match cmd {
+                    SunlightCmd::Set(on) => self.set_sunlight(on, false),
+                    SunlightCmd::Auto => self.set_sunlight(None, true),
                 }
             }
             Action::Player(cmd) => lb.player_cmd(cmd),

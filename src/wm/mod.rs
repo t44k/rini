@@ -63,6 +63,8 @@ pub struct Mapped {
     pub by_hand: bool,
     /// How opaque it is while it floats and isn't focused (`opacity` action, a rule).
     pub opacity: f32,
+    /// Sunlight mode inverts its colours (a rule's `invert = false`: it keeps them).
+    pub invert: bool,
 }
 
 impl Mapped {

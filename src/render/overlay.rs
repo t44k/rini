@@ -635,7 +635,9 @@ impl Rini {
         let clear = Color32F::from(self.config.decoration.background.premultiplied());
         let picker_output = overlay.output.clone();
         let reuse = overlay.screens.get(&name).map(|t| t.texture.clone());
-        match thumbnail::render_elements_copy(renderer, elements, size, scale, clear, reuse) {
+        // Shown on the picker's monitor: drawn for its gamma table, inverted or not.
+        let plain = !self.sunlight.inverted(&picker_output);
+        match thumbnail::render_elements_copy(renderer, elements, size, scale, clear, reuse, plain) {
             Ok(texture) => {
                 let Some(overlay) = self.overlay.as_mut() else { return };
                 match overlay.screens.get_mut(&name) {

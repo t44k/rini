@@ -139,6 +139,22 @@ impl Backend {
         }
     }
 
+    /// Sunlight mode: the output's gamma table on backwards, or forwards again.
+    pub fn set_gamma_inverted(&mut self, output: &Output, inverted: bool) -> anyhow::Result<()> {
+        match self {
+            Backend::Udev(udev) => udev.set_gamma_inverted(output, inverted),
+            _ => anyhow::bail!("gamma needs the DRM backend"),
+        }
+    }
+
+    /// Whether the output's gamma table is on backwards (`None`: it has none).
+    pub fn gamma_inverted(&self, output: &Output) -> Option<bool> {
+        match self {
+            Backend::Udev(udev) => udev.gamma_inverted(output),
+            _ => None,
+        }
+    }
+
     /// Modes an output supports, and the preferred one.
     pub fn output_modes(&self, output: &Output) -> (Vec<smithay::output::Mode>, Option<smithay::output::Mode>) {
         match self {

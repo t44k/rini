@@ -92,6 +92,7 @@ dwt = true                        # ignored while typing (palm rejection)
 # rail = "compact"                # how the menu island and rail start here ([layout.rail] mode)
 # rail_side = "right"             # which side they're on here ([layout.rail] side)
 # night = false                   # leave it out of night light
+# sunlight = false                # leave it out of sunlight mode
 # touch = false                   # ignore touch on it
 # vrr = "on-demand"               # variable refresh: false, true, or "on-demand" (while a
 #                                 # fullscreen window, or a game or video in focus, shows)
@@ -290,6 +291,19 @@ fade = 30               # minutes to warm up after the start and to cool down be
 # latitude = 47.5       # where the sun is followed from; [plugins.weather]'s place by default
 # longitude = 19.04
 
+# Sunlight mode: the colours inverted, through the monitors' gamma tables (on top of night light),
+# so the screen stays readable in bright light: by the ambient light sensor (read every two
+# seconds while a screen is on) or by hand (Mod+Shift+I, `sunlight on|off|toggle|auto`, the hub's
+# Monitors page), by hand until the light next changes. Screenshots and screen sharing keep the
+# real colours.
+[sunlight]
+auto = true             # follow the light sensor
+on_lux = 1500           # inverted at this much light (lux) or more...
+off_lux = 400           # ...and back at this much or less
+hold = 6                # seconds the light has to stay past a threshold
+keep_video = true       # videos keep their colours (players, and browsers' video surfaces)
+max_brightness = true   # full brightness while inverted (the brightness before comes back)
+
 [animations]
 enabled = true
 windows = { curve = "easy", ms = 150 }
@@ -387,6 +401,9 @@ ignore = ["org.keepassxc.KeePassXC", "KeePassXC", "Bitwarden", "1Password", "com
 "Mod+P" = "pin"
 # Pin the board itself: it leads every workspace's rail, and comes along to where you open it.
 "Mod+Shift+P" = "board toggle-pin"
+# Sunlight mode (inverted colours) by hand, on the lock screen too; the light sensor takes over
+# again when the light next changes.
+"Mod+Shift+I" = { action = "sunlight toggle", locked = true }
 
 # Copy/cut/paste on Mod, macOS style.
 "Mod+C" = "send-shortcut copy"
@@ -551,6 +568,11 @@ ignore = ["org.keepassxc.KeePassXC", "KeePassXC", "Bitwarden", "1Password", "com
 # floating = true
 # size = ["65%", "70%"]
 # opacity = 0.9
+
+# Keep a window's colours in sunlight mode (a video call drawn inside the page, an image editor).
+# [[window_rule]]
+# app_id = "^zoom$"
+# invert = false
 
 # Show a window on every board: tiled, in a band of the canvas the boards leave free; floating if it
 # floats (picture-in-picture windows are pinned like that by default; `pin = false` stops it).

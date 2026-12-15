@@ -298,6 +298,7 @@ impl State {
                             "rail_side": lb.rail_side(&os.output).name(),
                             "rail_peek": lb.peek_progress(&os.output),
                             "night": lb.night.outputs.get(&os.output.name()).map(|n| night_json(*n)),
+                            "sunlight": lb.sunlight.outputs.get(&os.output.name()).map(|s| sunlight_json(*s)),
                             "touchscreens": lb.monitors_cx.monitors.iter()
                                 .find(|m| m.name == os.output.name())
                                 .map(|m| m.touchscreens.clone())
@@ -354,6 +355,34 @@ impl State {
                             "night": lb.night.outputs.get(&name).map(|n| night_json(*n)),
                             "applied": lb.night.applied.get(&name),
                         })
+                    }).collect::<Vec<_>>(),
+                })
+            }
+            Some("sunlight") => {
+                let s = &lb.sunlight;
+                let config = &lb.config.sunlight;
+                let now = std::time::Instant::now();
+                json!({
+                    "ok": true,
+                    "active": s.active,
+                    "auto": config.auto,
+                    "manual": s.manual,
+                    "sensor": s.has_sensor,
+                    "lux": s.lux,
+                    "bright": s.verdict(config),
+                    "pending_s": s.sensor.pending_for(now).map(|d| d.as_secs_f64()),
+                    "read_ms": s.took.map(|d| d.as_secs_f64() * 1000.0),
+                    "read_ago_s": s.read_at.map(|at| now.duration_since(at).as_secs_f64()),
+                    "reading": s.gate.load(std::sync::atomic::Ordering::Relaxed),
+                    "on_lux": config.on_lux,
+                    "off_lux": config.off_lux,
+                    "hold_s": config.hold().as_secs(),
+                    "keep_video": config.keep_video,
+                    "max_brightness": config.max_brightness,
+                    "boost_from": s.boost,
+                    "outputs": lb.outputs.iter().map(|os| {
+                        let name = os.output.name();
+                        json!({ "name": name, "sunlight": s.outputs.get(&name).map(|o| sunlight_json(*o)) })
                     }).collect::<Vec<_>>(),
                 })
             }
@@ -418,7 +447,7 @@ fn send_line(stream: &UnixStream, line: &str) -> bool {
 
 const QUERIES: &[&str] = &[
     "version", "windows", "workspaces", "outputs", "focused", "pointer", "theme", "panel", "widgets", "services", "clipboard", "night",
-    "notifications", "interactions", "overlay", "plugins", "captures", "idle", "input", "event-stream",
+    "sunlight", "notifications", "interactions", "overlay", "plugins", "captures", "idle", "input", "event-stream",
 ];
 
 /// What night light does on a monitor.
@@ -429,6 +458,16 @@ fn night_json(night: crate::night::OutputNight) -> Value {
         OutputNight::Excluded => json!({ "state": "excluded" }),
         OutputNight::NoGamma => json!({ "state": "no-gamma" }),
         OutputNight::Client => json!({ "state": "client" }),
+    }
+}
+
+/// What sunlight mode does on a monitor.
+fn sunlight_json(sunlight: crate::sunlight::OutputSunlight) -> Value {
+    use crate::sunlight::OutputSunlight;
+    match sunlight {
+        OutputSunlight::Applied(inverted) => json!({ "state": "applied", "inverted": inverted }),
+        OutputSunlight::Excluded => json!({ "state": "excluded" }),
+        OutputSunlight::NoGamma => json!({ "state": "no-gamma" }),
     }
 }
 

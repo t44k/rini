@@ -536,8 +536,22 @@ impl Rini {
             v.new_set |= rule.new_set;
             v.pinned = rule.pin.unwrap_or(v.pinned);
             v.opacity = v.opacity.or(rule.opacity);
+            v.invert = v.invert.or(rule.invert);
         }
         v
+    }
+
+    /// Whether sunlight mode inverts a window, by the rules for its app id and title now (a rule
+    /// with `invert = false` keeps its colours).
+    pub fn refresh_invert(&mut self, id: WindowId) {
+        let Some(mapped) = self.window(id) else { return };
+        let invert = self.rule_verdict(&mapped.app_id, &mapped.title).invert.unwrap_or(true);
+        if let Some(w) = self.window_mut(id)
+            && w.invert != invert
+        {
+            w.invert = invert;
+            self.queue_redraw_all();
+        }
     }
 
     /// The rules' optimal size for a window of `app_id` and `title` when it floats, in the work
@@ -671,7 +685,9 @@ impl Rini {
         };
         let pid = client_pid(&window, &self.display_handle);
         debug!(?id, %app_id, %title, "mapping window");
-        let opacity = self.rule_verdict(&app_id, &title).opacity.unwrap_or(1.0) as f32;
+        let verdict = self.rule_verdict(&app_id, &title);
+        let opacity = verdict.opacity.unwrap_or(1.0) as f32;
+        let invert = verdict.invert.unwrap_or(true);
         self.windows.push(Mapped {
             id,
             window,
@@ -691,6 +707,7 @@ impl Rini {
             opened: std::time::Instant::now(),
             by_hand: false,
             opacity,
+            invert,
         });
         let stage = self.tiling_rect(ws);
         let join = self.config.layout.groups.join;
@@ -747,6 +764,8 @@ impl Rini {
     /// If the rules or the picture-in-picture checks float it now, it floats (pinned above every
     /// board, if so), unless it was placed by hand meanwhile.
     pub fn recheck_rules(&mut self, id: WindowId) {
+        // Whether sunlight mode spares it follows the title all along (a browser's tab).
+        self.refresh_invert(id);
         let Some(mapped) = self.window(id) else { return };
         if mapped.by_hand || mapped.opened.elapsed() > RULES_LATE {
             return;
@@ -1823,6 +1842,7 @@ struct RuleVerdict {
     size: Option<[RuleLength; 2]>,
     new_set: bool,
     opacity: Option<f64>,
+    invert: Option<bool>,
 }
 
 /// Where a window floats the first time: at the rules' optimal size, else 80% of its tile (or

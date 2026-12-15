@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::LoopHandle;
@@ -62,6 +64,8 @@ pub struct SysInfo {
     pub fans: Vec<Fan>,
     /// The last few minutes of loads, for the system page's graphs.
     pub history: History,
+    /// The ambient light, when sunlight mode asked for it this time.
+    pub light: Option<crate::sunlight::LightReading>,
 }
 
 /// A fan, as hwmon reports it.
@@ -355,13 +359,19 @@ pub fn dbm_to_percent(dbm: i32) -> u8 {
 }
 
 /// Reads the status every two seconds on its own thread (wifi every six, the battery every
-/// thirty) and hands it to the event loop.
-pub fn start_worker(loop_handle: &LoopHandle<'static, crate::state::State>) {
+/// thirty) and hands it to the event loop. The ambient light rides along while `light` says so
+/// (sunlight mode follows it and a screen is on): no wakeups of its own.
+pub fn start_worker(loop_handle: &LoopHandle<'static, crate::state::State>, light: Arc<AtomicBool>) {
     let (sender, receiver) = channel::channel::<SysInfo>();
     let inserted = loop_handle.insert_source(receiver, |event, _, state| {
-        if let channel::Event::Msg(info) = event {
+        if let channel::Event::Msg(mut info) = event {
+            let reading = info.light.take();
             state.rini.sysinfo = info;
             state.rini.refresh_menu();
+            match reading {
+                Some(reading) => state.sunlight_sample(reading),
+                None => state.rini.sync_sunlight_gate(),
+            }
         }
     });
     if let Err(err) = inserted {
@@ -373,7 +383,10 @@ pub fn start_worker(loop_handle: &LoopHandle<'static, crate::state::State>) {
         let mut cpu = CpuSampler::default();
         let mut gpu = GpuSampler::default();
         let mut info = SysInfo::default();
+        let mut sensor = crate::sunlight::LightReader::new(crate::sunlight::IIO_ROOT);
         for tick in 0u64.. {
+            // A read waits ~100 ms for the sensor hub, asleep: hardly any CPU.
+            info.light = light.load(Ordering::Relaxed).then(|| sensor.read());
             if let Some(load) = cpu.sample() {
                 info.cpu = Some(load);
             }

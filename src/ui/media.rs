@@ -310,7 +310,7 @@ pub fn parse_wpctl_volume(text: &str) -> Option<(u8, bool)> {
 }
 
 /// The first backlight's brightness in percent.
-fn read_backlight(root: &Path) -> Option<u8> {
+pub(crate) fn read_backlight(root: &Path) -> Option<u8> {
     let mut devices: Vec<_> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).collect();
     devices.sort();
     devices.into_iter().find_map(|dir| {

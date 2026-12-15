@@ -118,7 +118,8 @@ void main() {
 "#;
 
 /// Window surfaces clipped to rounded corners (each with its own radius). `input_to_geo` maps
-/// texture coordinates to the window geometry, `geo_size` is in logical pixels.
+/// texture coordinates to the window geometry, `geo_size` is in logical pixels. `invert` 1:
+/// drawn inverted, for an inverted monitor (sunlight mode) to turn back.
 const CLIPPED_SURFACE: &str = r#"
 #version 100
 
@@ -147,6 +148,7 @@ uniform vec2 geo_size;
 // Top-left, top-right, bottom-right, bottom-left.
 uniform vec4 radii;
 uniform float scale;
+uniform float invert;
 
 void main() {
     vec3 coords_geo = input_to_geo * vec3(v_coords, 1.0);
@@ -160,7 +162,50 @@ void main() {
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0);
 #endif
+    // Premultiplied: the inverse of a colour at this alpha.
+    color.rgb = mix(color.rgb, color.a - color.rgb, invert);
     color = color * alpha * clip;
+
+#if defined(DEBUG_FLAGS)
+    if (tint == 1.0)
+        color = vec4(0.0, 0.2, 0.0, 0.2) + color * 0.8;
+#endif
+    gl_FragColor = color;
+}
+"#;
+
+/// A surface drawn inverted (premultiplied), for an inverted monitor (sunlight mode) to turn
+/// back: a video keeps its colours.
+const INVERTED_SURFACE: &str = r#"
+#version 100
+
+//_DEFINES_
+
+#if defined(EXTERNAL)
+#extension GL_OES_EGL_image_external : require
+#endif
+
+precision highp float;
+#if defined(EXTERNAL)
+uniform samplerExternalOES tex;
+#else
+uniform sampler2D tex;
+#endif
+
+uniform float alpha;
+varying vec2 v_coords;
+
+#if defined(DEBUG_FLAGS)
+uniform float tint;
+#endif
+
+void main() {
+    vec4 color = texture2D(tex, v_coords);
+#if defined(NO_ALPHA)
+    color = vec4(color.rgb, 1.0);
+#endif
+    color.rgb = color.a - color.rgb;
+    color = color * alpha;
 
 #if defined(DEBUG_FLAGS)
     if (tint == 1.0)
@@ -231,6 +276,7 @@ pub struct Shaders {
     pub thumbnail: GlesPixelProgram,
     pub border: GlesPixelProgram,
     pub clipped_surface: GlesTexProgram,
+    pub inverted_surface: GlesTexProgram,
     pub blur_show: GlesPixelProgram,
     pub blur_behind: GlesPixelProgram,
 }
@@ -270,8 +316,10 @@ impl Shaders {
                 UniformName::new("geo_size", UniformType::_2f),
                 UniformName::new("radii", UniformType::_4f),
                 f("scale"),
+                f("invert"),
             ],
         )?;
+        let inverted_surface = renderer.compile_custom_texture_shader(INVERTED_SURFACE, &[])?;
         let blur_show = renderer.compile_custom_pixel_shader(BLUR_SHOW, &[UniformName::new("src_tex", UniformType::_1i)])?;
         let blur_behind = renderer.compile_custom_pixel_shader(
             BLUR_BEHIND,
@@ -282,7 +330,7 @@ impl Shaders {
                 UniformName::new("notch", UniformType::_2f),
             ],
         )?;
-        Ok(Shaders { thumbnail, border, clipped_surface, blur_show, blur_behind })
+        Ok(Shaders { thumbnail, border, clipped_surface, inverted_surface, blur_show, blur_behind })
     }
 
     /// The programs for this renderer's GL context, compiled on first use.

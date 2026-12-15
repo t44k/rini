@@ -78,6 +78,10 @@ struct OutputSurface {
     connector: connector::Handle,
     feedback: Option<OutputDmabufFeedback>,
     gamma_size: u32,
+    /// The gamma table as night light or a gamma client last set it (`None`: as it came).
+    gamma_base: Option<Vec<u16>>,
+    /// Sunlight mode: the table goes on the CRTC backwards.
+    gamma_inverted: bool,
     vrr: VrrPolicy,
     /// The frame waiting for its vblank went out with VRR on.
     vrr_submitted: bool,
@@ -208,34 +212,45 @@ impl UdevBackend {
         Some(serde_json::json!({ "setting": v.setting.name(), "support": v.support.name(), "enabled": v.enabled, "failed": v.failed }))
     }
 
-    /// Applies a gamma ramp (`None` restores the identity ramp).
+    /// Applies a gamma ramp (`None` restores the identity ramp); backwards while sunlight mode
+    /// inverts the output.
     pub fn set_gamma(&mut self, output: &Output, ramp: Option<&[u16]>) -> anyhow::Result<()> {
-        let gpu = self.gpu.as_ref().context("no gpu")?;
+        let gpu = self.gpu.as_mut().context("no gpu")?;
         let id = output.user_data().get::<UdevOutputId>().context("not a drm output")?;
-        let surface = gpu.surfaces.get(&id.crtc).context("unknown output")?;
+        let surface = gpu.surfaces.get_mut(&id.crtc).context("unknown output")?;
         let size = surface.gamma_size as usize;
         if size == 0 {
             anyhow::bail!("output has no gamma table");
         }
-        let identity: Vec<u16>;
-        let ramp = match ramp {
-            Some(ramp) => ramp,
-            None => {
-                identity = (0..size)
-                    .map(|i| ((i as u64 * 0xffff) / (size as u64 - 1).max(1)) as u16)
-                    .cycle()
-                    .take(size * 3)
-                    .collect();
-                &identity
-            }
-        };
-        if ramp.len() != size * 3 {
+        if let Some(ramp) = ramp
+            && ramp.len() != size * 3
+        {
             anyhow::bail!("gamma ramp has {} entries, expected {}", ramp.len(), size * 3);
         }
-        let (red, rest) = ramp.split_at(size);
-        let (green, blue) = rest.split_at(size);
-        gpu.manager.device().set_gamma(id.crtc, red, green, blue)?;
+        write_gamma(gpu.manager.device(), id.crtc, size, ramp, surface.gamma_inverted)?;
+        surface.gamma_base = ramp.map(<[u16]>::to_vec);
         Ok(())
+    }
+
+    /// Sunlight mode: puts the output's gamma table on backwards (or forwards again).
+    pub fn set_gamma_inverted(&mut self, output: &Output, inverted: bool) -> anyhow::Result<()> {
+        let gpu = self.gpu.as_mut().context("no gpu")?;
+        let id = output.user_data().get::<UdevOutputId>().context("not a drm output")?;
+        let surface = gpu.surfaces.get_mut(&id.crtc).context("unknown output")?;
+        let size = surface.gamma_size as usize;
+        if size == 0 {
+            anyhow::bail!("output has no gamma table");
+        }
+        write_gamma(gpu.manager.device(), id.crtc, size, surface.gamma_base.as_deref(), inverted)?;
+        surface.gamma_inverted = inverted;
+        Ok(())
+    }
+
+    /// Whether the output's gamma table is on backwards (`None`: it has none).
+    pub fn gamma_inverted(&self, output: &Output) -> Option<bool> {
+        let gpu = self.gpu.as_ref()?;
+        let id = output.user_data().get::<UdevOutputId>()?;
+        gpu.surfaces.get(&id.crtc).filter(|s| s.gamma_size > 0).map(|s| s.gamma_inverted)
     }
 
     pub fn output_modes(&self, output: &Output) -> (Vec<WlMode>, Option<WlMode>) {
@@ -625,6 +640,8 @@ impl State {
                 connector: connector.handle(),
                 feedback,
                 gamma_size,
+                gamma_base: None,
+                gamma_inverted: false,
                 vrr,
                 vrr_submitted: false,
             },
@@ -653,6 +670,29 @@ impl State {
 
 #[derive(Debug, Clone)]
 struct OutputDescription(String);
+
+/// Puts a gamma table on a CRTC: `base` (or the identity), backwards when `inverted`.
+fn write_gamma(device: &DrmDevice, crtc: crtc::Handle, size: usize, base: Option<&[u16]>, inverted: bool) -> anyhow::Result<()> {
+    let identity;
+    let base = match base {
+        Some(base) => base,
+        None => {
+            identity = crate::sunlight::identity_ramp(size);
+            &identity
+        }
+    };
+    let reversed;
+    let ramp = if inverted {
+        reversed = crate::sunlight::reverse_ramp(base, size);
+        &reversed
+    } else {
+        base
+    };
+    let (red, rest) = ramp.split_at(size);
+    let (green, blue) = rest.split_at(size);
+    device.set_gamma(crtc, red, green, blue)?;
+    Ok(())
+}
 
 pub fn output_description(output: &Output) -> String {
     output

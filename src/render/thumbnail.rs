@@ -123,7 +123,8 @@ pub fn render_window(
 }
 
 /// Renders a whole output's `elements` (front to back, as composed for it) into a mipmapped
-/// texture `size` big: the share picker's picture of a screen.
+/// texture `size` big: the share picker's picture of a screen. `plain`: what sunlight mode
+/// spares is drawn as it is (the picture shows on a monitor that isn't inverted).
 pub fn render_elements_copy(
     renderer: &mut GlesRenderer,
     elements: &[&super::OutputElements],
@@ -131,6 +132,7 @@ pub fn render_elements_copy(
     scale: f64,
     clear: Color32F,
     reuse: Option<GlesTexture>,
+    plain: bool,
 ) -> Result<GlesTexture, GlesError> {
     let size = Size::from((size.w.max(1), size.h.max(1)));
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
@@ -143,7 +145,7 @@ pub fn render_elements_copy(
         let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
         let full = Rectangle::from_size(size);
         frame.clear(clear, &[full])?;
-        crate::capture::draw_elements(&mut frame, scale, elements, full, &mut std::collections::HashMap::new())?;
+        crate::capture::draw_elements(&mut frame, scale, elements, full, &mut std::collections::HashMap::new(), plain)?;
         let _ = frame.finish()?;
     }
     mipmap(renderer, &texture)?;

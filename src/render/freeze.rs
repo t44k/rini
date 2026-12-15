@@ -2,6 +2,9 @@
 //! toolbar has folded away) and drawn instead of the live scene, with only the pointer and the
 //! overlay layer (slurp picking a region) live above it, until the shot is taken. grim's capture
 //! waits for the picture, so it saves the moment the screenshot was asked for.
+//!
+//! On a monitor sunlight mode inverts, the picture holds what it spares drawn inverted (for the
+//! gamma table to turn back), so captures get a plain twin of it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -28,6 +31,9 @@ const MAX_FREEZE: Duration = Duration::from_secs(60);
 pub struct Freeze {
     /// Each screen's picture, once taken.
     frames: HashMap<String, TextureBuffer<GlesTexture>>,
+    /// The pictures as they really look, where sunlight mode spares something on an inverted
+    /// screen (what captures get).
+    plain: HashMap<String, TextureBuffer<GlesTexture>>,
     /// Tells this freeze from a later one (for its timeout).
     generation: u64,
 }
@@ -40,7 +46,7 @@ impl Rini {
         }
         self.freeze_generation += 1;
         let generation = self.freeze_generation;
-        self.freeze = Some(Freeze { frames: HashMap::new(), generation });
+        self.freeze = Some(Freeze { frames: HashMap::new(), plain: HashMap::new(), generation });
         let _ = self.loop_handle.insert_source(Timer::from_duration(MAX_FREEZE), move |_, _, state| {
             if state.rini.freeze.as_ref().is_some_and(|f| f.generation == generation) {
                 warn!("the screenshot didn't finish; the screens move again");
@@ -75,20 +81,15 @@ impl Rini {
         let mut elements = Vec::new();
         self.cursor_elements(renderer, output, scale, &mut elements);
         layer_elements(renderer, output, Layer::Overlay, scale, None, &mut elements);
-        let size = output_geometry(output).size;
-        // The picture is the screen's pixels: all of them, drawn over the screen's logical size
-        // (without saying so, only its top-left corner would be, scaled up, on a scaled screen).
-        let pixels = output.current_mode().map(|mode| output.current_transform().transform_size(mode.size))?;
-        let whole = Rectangle::<f64, Logical>::from_size((f64::from(pixels.w), f64::from(pixels.h)).into());
-        elements.push(OutputElements::Frozen(TextureRenderElement::from_texture_buffer(
-            Point::<f64, Physical>::from((0.0, 0.0)),
-            &buffer,
-            None,
-            Some(whole),
-            Some(size),
-            Kind::Unspecified,
-        )));
+        elements.push(frozen_picture(&buffer, output)?);
         Some(elements)
+    }
+
+    /// The picture as `output` really looks, when it differs from the one shown (sunlight mode
+    /// spares something on it): what captures take instead.
+    pub(crate) fn frozen_plain_element(&self, output: &Output) -> Option<OutputElements> {
+        let buffer = self.freeze.as_ref()?.plain.get(&output.name())?;
+        frozen_picture(buffer, output)
     }
 
     /// Takes `output`'s picture from the live `elements` (all but the pointer and the overlay
@@ -113,11 +114,21 @@ impl Rini {
         let scale = output.current_scale().fractional_scale();
         let below: Vec<&OutputElements> = elements[start..].iter().filter(|e| e.kind() != Kind::Cursor).collect();
         let clear = Color32F::from(self.config.decoration.background.premultiplied());
-        match picture(renderer, size, scale, clear, &below) {
-            Ok(texture) => {
+        // What sunlight mode spares is drawn inverted for this screen; captures get it plain.
+        let twin = self.sunlight.inverted(output) && below.iter().any(|e| e.spared());
+        let pictures = picture(renderer, size, scale, clear, &below, false).and_then(|shown| {
+            let plain = twin.then(|| picture(renderer, size, scale, clear, &below, true)).transpose()?;
+            Ok((shown, plain))
+        });
+        match pictures {
+            Ok((texture, plain)) => {
                 let buffer = TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
+                let plain = plain.map(|t| TextureBuffer::from_texture(renderer, t, 1, Transform::Normal, None));
                 if let Some(freeze) = &mut self.freeze {
                     freeze.frames.insert(output.name(), buffer);
+                    if let Some(plain) = plain {
+                        freeze.plain.insert(output.name(), plain);
+                    }
                 }
             }
             Err(err) => {
@@ -128,13 +139,31 @@ impl Rini {
     }
 }
 
-/// `elements` drawn into a new texture of `size`.
+/// A picture of `output` as an element over the whole screen.
+fn frozen_picture(buffer: &TextureBuffer<GlesTexture>, output: &Output) -> Option<OutputElements> {
+    let size = output_geometry(output).size;
+    // The picture is the screen's pixels: all of them, drawn over the screen's logical size
+    // (without saying so, only its top-left corner would be, scaled up, on a scaled screen).
+    let pixels = output.current_mode().map(|mode| output.current_transform().transform_size(mode.size))?;
+    let whole = Rectangle::<f64, Logical>::from_size((f64::from(pixels.w), f64::from(pixels.h)).into());
+    Some(OutputElements::Frozen(TextureRenderElement::from_texture_buffer(
+        Point::<f64, Physical>::from((0.0, 0.0)),
+        buffer,
+        None,
+        Some(whole),
+        Some(size),
+        Kind::Unspecified,
+    )))
+}
+
+/// `elements` drawn into a new texture of `size` (`plain`: what sunlight mode spares as it is).
 fn picture(
     renderer: &mut GlesRenderer,
     size: Size<i32, Physical>,
     scale: f64,
     clear: Color32F,
     elements: &[&OutputElements],
+    plain: bool,
 ) -> anyhow::Result<GlesTexture> {
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let mut texture: GlesTexture = Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, buffer_size)?;
@@ -143,7 +172,7 @@ fn picture(
         let full = Rectangle::from_size(size);
         let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
         frame.clear(clear, &[full])?;
-        crate::capture::draw_elements(&mut frame, scale, elements, full, &mut HashMap::new())?;
+        crate::capture::draw_elements(&mut frame, scale, elements, full, &mut HashMap::new(), plain)?;
         frame.finish()?.wait()?;
     }
     Ok(texture)

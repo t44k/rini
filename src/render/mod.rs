@@ -9,6 +9,7 @@ pub mod freeze;
 mod overlay;
 mod rail;
 pub mod shaders;
+pub mod spared;
 pub mod thumbnail;
 pub mod wallpaper;
 
@@ -37,6 +38,7 @@ use smithay::wayland::shell::wlr_layer::Layer;
 use self::anim::{VisualFrame, frame_of};
 use self::clipped::ClippedSurfaceElement;
 use self::shaders::Shaders;
+use self::spared::{SparedSurfaceElement, Sparing};
 use self::thumbnail::{Due, Fill, PlaneParams, ThumbnailElement};
 use crate::layout::set::SetId;
 use crate::layout::stage::thumbnail_box;
@@ -57,11 +59,24 @@ render_elements! {
     Shader = PixelShaderElement,
     Thumbnail = ThumbnailElement,
     Clipped = ClippedSurfaceElement,
+    /// A surface sunlight mode spares, drawn inverted for the gamma table to turn back.
+    Spared = spared::SparedSurfaceElement,
     Ui = UiElement,
     Blur = blur::BlurElement,
     Backdrop = backdrop::BackdropElement,
     /// A screen held still for a screenshot.
     Frozen = TextureRenderElement<GlesTexture>,
+}
+
+impl OutputElements {
+    /// A surface sunlight mode spares, drawn inverted for an inverted monitor.
+    pub fn spared(&self) -> bool {
+        match self {
+            OutputElements::Spared(_) => true,
+            OutputElements::Clipped(e) => e.inverts(),
+            _ => false,
+        }
+    }
 }
 
 /// How much more detailed than a strip slot a preview's offscreen copy is (its mipmaps filter
@@ -1263,6 +1278,13 @@ impl Rini {
         let overflows = shown_size != geo_size && !mapped.floating;
         let shown_size = if overflows { shown_size } else { geo_size };
         let clip = open >= 1.0 && !fullscreen && (rounded || overflows);
+        // On a monitor sunlight mode inverts, what it spares is drawn inverted (for the gamma
+        // table to turn back).
+        let sparing = match shaders {
+            Some(_) => self.sparing(id, output),
+            None => Sparing::None,
+        };
+        let mapped = self.window(id).unwrap();
         if clip && let Some(shaders) = shaders && let Some(surface) = mapped.window.wl_surface() {
             // Popups go on top, unclipped.
             for (popup, popup_offset) in smithay::desktop::PopupManager::popups_for_surface(&surface) {
@@ -1270,7 +1292,7 @@ impl Rini {
                 out.extend(
                     render_elements_from_surface_tree(renderer, popup.wl_surface(), loc + offset, scale, alpha, Kind::Unspecified)
                         .into_iter()
-                        .map(OutputElements::Surface),
+                        .map(|e| spare_or_not(e, &sparing, shaders)),
                 );
             }
             let geometry: Rectangle<i32, Physical> =
@@ -1279,21 +1301,28 @@ impl Rini {
                 render_elements_from_surface_tree(renderer, &surface, loc, scale, alpha, Kind::Unspecified);
             for element in surfaces {
                 if ClippedSurfaceElement::needs_clipping(&element, geometry, radii, scale) {
+                    let invert = sparing.spares(&element);
                     out.push(OutputElements::Clipped(ClippedSurfaceElement::new(
                         element,
                         shaders.clipped_surface.clone(),
                         geometry,
                         radii,
                         scale,
+                        invert,
                     )));
                 } else {
-                    out.push(OutputElements::Surface(element));
+                    out.push(spare_or_not(element, &sparing, shaders));
                 }
             }
         } else {
             let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                 mapped.window.render_elements(renderer, loc, Scale::from(scale), alpha);
-            self.push_window_surfaces(surfaces, open, rect, output_loc, scale, out);
+            // A fullscreen video is spared whole: the bars around it stay black.
+            let sparing = match sparing {
+                Sparing::Video(_) if fullscreen && surfaces.iter().any(spared::shows_video_frames) => Sparing::All,
+                sparing => sparing,
+            };
+            self.push_window_surfaces(surfaces, open, rect, output_loc, scale, (&sparing, shaders), out);
         }
         let mapped = self.window(id).unwrap();
         let border = mapped.border && !fullscreen && !solo && self.config.decoration.border_width > 0.0;
@@ -1346,6 +1375,7 @@ impl Rini {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_window_surfaces(
         &self,
         surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
@@ -1353,19 +1383,47 @@ impl Rini {
         rect: Rectangle<f64, Logical>,
         output_loc: Point<f64, Logical>,
         scale: f64,
+        (sparing, shaders): (&Sparing, Option<&Shaders>),
         out: &mut Vec<OutputElements>,
     ) {
         if open < 1.0 {
             let center: Point<i32, Physical> =
                 (rect.loc - output_loc + rect.size.downscale(2.0).to_point()).to_physical_precise_round(scale);
             let s = 0.9 + 0.1 * open;
-            out.extend(
-                surfaces
-                    .into_iter()
-                    .map(|e| OutputElements::Rescaled(RescaleRenderElement::from_element(e, center, s))),
-            );
+            out.extend(surfaces.into_iter().map(|e| match shaders {
+                Some(shaders) if sparing.spares(&e) => {
+                    let solid = spared::solid_color(&e);
+                    let rescaled = RescaleRenderElement::from_element(e, center, s);
+                    OutputElements::Spared(SparedSurfaceElement::rescaled(rescaled, solid, shaders.inverted_surface.clone()))
+                }
+                _ => OutputElements::Rescaled(RescaleRenderElement::from_element(e, center, s)),
+            }));
         } else {
-            out.extend(surfaces.into_iter().map(OutputElements::Surface));
+            out.extend(surfaces.into_iter().map(|e| match shaders {
+                Some(shaders) => spare_or_not(e, sparing, shaders),
+                None => OutputElements::Surface(e),
+            }));
+        }
+    }
+
+    /// Which of a window's surfaces sunlight mode spares on `output`: none unless it's inverted;
+    /// all of it for a rule's `invert = false` or a video player; else (`keep_video`) its video
+    /// surfaces.
+    fn sparing(&self, id: WindowId, output: &Output) -> Sparing {
+        let Some(mapped) = self.window(id) else { return Sparing::None };
+        if !self.sunlight.inverted(output) {
+            return Sparing::None;
+        }
+        if !mapped.invert {
+            return Sparing::All;
+        }
+        if !self.config.sunlight.keep_video {
+            return Sparing::None;
+        }
+        let Some(root) = mapped.window.wl_surface() else { return Sparing::None };
+        match spared::video_surfaces(&root) {
+            (true, _) => Sparing::All,
+            (false, ids) => Sparing::Video(ids),
         }
     }
 
@@ -1609,6 +1667,15 @@ fn slot_blur_shape(
 }
 
 /// `rect` relative to `stage`, both axes scaled to 0..1 (where it goes in a preview).
+/// A window's surface as it is, or drawn inverted when sunlight mode spares it.
+fn spare_or_not(element: WaylandSurfaceRenderElement<GlesRenderer>, sparing: &Sparing, shaders: &Shaders) -> OutputElements {
+    if sparing.spares(&element) {
+        OutputElements::Spared(SparedSurfaceElement::new(element, shaders.inverted_surface.clone()))
+    } else {
+        OutputElements::Surface(element)
+    }
+}
+
 fn normalized(rect: Rect, stage: Rect) -> Rect {
     Rectangle::new(
         ((rect.loc.x - stage.loc.x) / stage.size.w.max(1.0), (rect.loc.y - stage.loc.y) / stage.size.h.max(1.0)).into(),

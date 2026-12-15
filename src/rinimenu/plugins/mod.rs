@@ -56,12 +56,13 @@ pub const BUILTIN_PLUGINS: &[&str] = &[
 pub const BUILTIN_WIDGETS: &[&str] = &[
     "clock", "date", "workspace", "battery", "power-profile", "keep-awake", "wifi", "bluetooth", "media", "weather",
     "volume", "mic", "brightness", "cpu", "memory", "temperature", "fans", "keyboard-layout", "launcher", "notifications",
+    "sunlight",
 ];
 
 /// Ids of the built-in toolbar buttons, for checking `[menu] toolbar`.
 pub const BUILTIN_TOOLS: &[&str] = &[
-    "launcher", "screenshot", "wifi", "bluetooth", "keep-awake", "night", "notifications", "dnd", "clipboard", "settings", "power",
-    "lock",
+    "launcher", "screenshot", "wifi", "bluetooth", "keep-awake", "night", "sunlight", "notifications", "dnd", "clipboard", "settings",
+    "power", "lock",
 ];
 
 /// A glyph from a ramp, by percent.

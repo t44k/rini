@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use smithay::input::keyboard::{Keysym, xkb};
 
 use super::action::{BacklightCmd, LayoutCmd, OpacityCmd, 
-    Action, ClipAction, ClipRef, DEFAULT_SPECIAL, Direction, ExpandCmd, GroupCmd, KeysCmd, MediaAction, NightCmd, NotifyAction,
+    Action, ClipAction, ClipRef, DEFAULT_SPECIAL, Direction, ExpandCmd, GroupCmd, KeysCmd, MediaAction, NightCmd, NotifyAction, SunlightCmd,
     OutputTarget, OverviewCmd, PickCmd, PlaceCmd, SetTarget, Shortcut, ShotTarget, StageCmd, SwitcherCmd, Toggle,
     WorkspaceTarget,
 };
@@ -414,6 +414,17 @@ pub fn describe(action: &Action, specials: &HashMap<String, String>) -> Option<D
             .into(),
         ),
         Action::Night(NightCmd::Auto) => one(Session, 33, "Night light on its schedule".into()),
+        Action::Sunlight(SunlightCmd::Set(on)) => one(
+            Session,
+            35,
+            match on {
+                None => "Sunlight mode (inverted colours), on or off",
+                Some(true) => "Sunlight mode on",
+                Some(false) => "Sunlight mode off",
+            }
+            .into(),
+        ),
+        Action::Sunlight(SunlightCmd::Auto) => one(Session, 35, "Sunlight mode by the light sensor".into()),
         Action::PowerProfile(None) => one(Session, 34, "The next power profile".into()),
         Action::PowerProfile(Some(name)) => one(Session, 34, format!("Power profile: {name}")),
         Action::WindowSettings => one(Windows, 61, "The window's settings (its rule)".into()),

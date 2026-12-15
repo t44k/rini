@@ -243,6 +243,8 @@ pub struct Rini {
     pub freeze_generation: u64,
     /// Night light: the override, what each monitor got, and its timer.
     pub night: crate::night::NightState,
+    /// Sunlight mode: the light sensor's verdict, the override and each monitor's inversion.
+    pub sunlight: crate::sunlight::SunlightState,
     /// Touchscreens and the touches under way.
     pub touch: crate::input::touch::TouchState,
     /// The monitors as the Monitors page shows them.
@@ -542,7 +544,8 @@ impl Rini {
         let (theme_worker, cached_palette) = crate::theme::worker::ThemeWorker::new(&loop_handle, &config);
         let theme = crate::theme::Theme::new(cached_palette.unwrap_or_else(crate::theme::Palette::builtin), &config);
         let wallpapers = crate::render::wallpaper::Wallpapers::new(&loop_handle);
-        crate::rinimenu::start(&loop_handle);
+        let sunlight = crate::sunlight::SunlightState::default();
+        crate::rinimenu::start(&loop_handle, sunlight.gate.clone());
         let icons = crate::ui::icons::IconCache::new(&loop_handle);
         let locker = crate::ui::lock::Locker::new(&loop_handle);
         let media = crate::ui::media::Media::new(&loop_handle);
@@ -664,6 +667,7 @@ impl Rini {
             freeze: None,
             freeze_generation: 0,
             night: Default::default(),
+            sunlight,
             touch: Default::default(),
             monitors_cx: Default::default(),
             sleep_requested: false,
@@ -1201,6 +1205,11 @@ impl Rini {
             self.apply_keep_awake();
         }
         self.animations.configure(&self.config.animations);
+        // A rule's `invert` (sunlight mode) applies to the open windows at once.
+        let ids: Vec<crate::wm::WindowId> = self.windows.iter().map(|w| w.id).collect();
+        for id in ids {
+            self.refresh_invert(id);
+        }
         self.rearm_idle_timer();
         self.rearm_night_timer();
         self.arrange_all();

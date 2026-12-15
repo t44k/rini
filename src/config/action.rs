@@ -282,6 +282,14 @@ pub enum NightCmd {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SunlightCmd {
+    /// Inverted or not by hand (`None`: the other way from now), until the light next changes.
+    Set(Option<bool>),
+    /// Back to the light sensor.
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toggle {
     On,
     Off,
@@ -488,6 +496,9 @@ pub enum Action {
     /// `night on|off|toggle|auto` (by hand until the schedule next changes; `auto` goes back to
     /// it), or `night preview <kelvin|off>` (every monitor at that warmth for now).
     Night(NightCmd),
+    /// `sunlight [on|off|toggle|auto]`: inverted colours by hand until the light next changes
+    /// (alone: toggle); `auto` goes back to the light sensor.
+    Sunlight(SunlightCmd),
     /// `notifications dnd [on|off|toggle]`, `clear`, `dismiss [id]`, `invoke <id> [action]`,
     /// `take-over`.
     Notifications(NotifyAction),
@@ -963,6 +974,14 @@ impl Action {
                 Some(other) => bail!("`night` takes on, off, toggle, auto or preview <kelvin|off>, not `{other}`"),
                 None => bail!("`night` takes on, off, toggle, auto or preview <kelvin|off>"),
             }),
+            // Alone it's a toggle for binds; `rini msg sunlight` is still the query.
+            "sunlight" => Action::Sunlight(match arg(0) {
+                Some("on") => SunlightCmd::Set(Some(true)),
+                Some("off") => SunlightCmd::Set(Some(false)),
+                Some("toggle") | None => SunlightCmd::Set(None),
+                Some("auto") => SunlightCmd::Auto,
+                Some(other) => bail!("`sunlight` takes on, off, toggle or auto, not `{other}`"),
+            }),
             "clipboard" => {
                 let nth = || -> anyhow::Result<ClipRef> {
                     let n = arg(1).map_or(Ok(1), |n| n.parse::<usize>()).context("`clipboard` takes a position (1 is the newest)")?;
@@ -1178,6 +1197,12 @@ mod tests {
         assert_eq!(Action::parse("night preview off").unwrap(), Action::Night(NightCmd::Preview(None)));
         assert!(Action::parse("night preview 12").is_err());
         assert!(Action::parse("night sometimes").is_err());
+        assert_eq!(Action::parse("sunlight").unwrap(), Action::Sunlight(SunlightCmd::Set(None)));
+        assert_eq!(Action::parse("sunlight toggle").unwrap(), Action::Sunlight(SunlightCmd::Set(None)));
+        assert_eq!(Action::parse("sunlight on").unwrap(), Action::Sunlight(SunlightCmd::Set(Some(true))));
+        assert_eq!(Action::parse("sunlight off").unwrap(), Action::Sunlight(SunlightCmd::Set(Some(false))));
+        assert_eq!(Action::parse("sunlight auto").unwrap(), Action::Sunlight(SunlightCmd::Auto));
+        assert!(Action::parse("sunlight bright").is_err());
         assert_eq!(Action::parse("touch tap 10 20.5").unwrap(), Action::Touch(TouchCmd::Tap(10.0, 20.5)));
         assert_eq!(Action::parse("touch down 1 10 20").unwrap(), Action::Touch(TouchCmd::Down(1, 10.0, 20.0)));
         assert_eq!(Action::parse("touch move 1 15 25").unwrap(), Action::Touch(TouchCmd::Move(1, 15.0, 25.0)));

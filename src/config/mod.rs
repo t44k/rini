@@ -44,6 +44,8 @@ pub struct Config {
     pub idle: IdleConfig,
     /// Night light: warmer colours after sunset or between two times.
     pub night: NightConfig,
+    /// Sunlight mode: inverted colours in bright light (from the light sensor) or by hand.
+    pub sunlight: SunlightConfig,
     pub animations: Animations,
     pub special: Vec<SpecialConfig>,
     pub xwayland: Xwayland,
@@ -81,6 +83,7 @@ impl Default for Config {
             idle: IdleConfig::default(),
             lock: LockConfig::default(),
             night: NightConfig::default(),
+            sunlight: SunlightConfig::default(),
             animations: Animations::default(),
             special: Vec::new(),
             xwayland: Xwayland::default(),
@@ -320,6 +323,8 @@ pub struct OutputConfig {
     pub rail_side: Option<RailSide>,
     /// Night light on this monitor (on by default).
     pub night: Option<bool>,
+    /// Sunlight mode inverts this monitor's colours (on by default).
+    pub sunlight: Option<bool>,
     /// Touch input on this monitor (on by default).
     pub touch: Option<bool>,
 }
@@ -864,6 +869,38 @@ impl NightConfig {
     }
 }
 
+/// `[sunlight]`: sunlight mode, the colours inverted (through the monitors' gamma tables) so the
+/// screen stays readable in bright light; by the light sensor or by hand.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SunlightConfig {
+    /// Follow the ambient light sensor (the screen inverts in bright light by itself).
+    pub auto: bool,
+    /// Inverted at this many lux or more, held for `hold` seconds.
+    pub on_lux: u32,
+    /// Back to normal at this many lux or less (below `on_lux`), held for `hold` seconds.
+    pub off_lux: u32,
+    /// Seconds the light has to stay past a threshold before the screen switches.
+    pub hold: u32,
+    /// Videos (and video surfaces in browsers) keep their colours.
+    pub keep_video: bool,
+    /// The screen at full brightness while inverted (the brightness before comes back after).
+    pub max_brightness: bool,
+}
+
+impl Default for SunlightConfig {
+    fn default() -> Self {
+        SunlightConfig { auto: true, on_lux: 1500, off_lux: 400, hold: 6, keep_video: true, max_brightness: true }
+    }
+}
+
+impl SunlightConfig {
+    /// The hold as a duration, at most a minute.
+    pub fn hold(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.hold.min(60)))
+    }
+}
+
 /// `HH:MM` as minutes after midnight.
 pub fn parse_clock(text: &str) -> Option<u32> {
     let (h, m) = text.trim().split_once(':')?;
@@ -1194,6 +1231,8 @@ pub struct WindowRuleConfig {
     pub pin: Option<bool>,
     /// How opaque it is while it floats and isn't focused (0.2–1.0).
     pub opacity: Option<f64>,
+    /// `false`: sunlight mode leaves its colours as they are (a video player, a video call).
+    pub invert: Option<bool>,
 }
 
 /// The least opaque a window gets (a rule's `opacity`, the `opacity` action).
@@ -1259,6 +1298,7 @@ pub struct WindowRule {
     pub new_set: bool,
     pub pin: Option<bool>,
     pub opacity: Option<f64>,
+    pub invert: Option<bool>,
 }
 
 impl WindowRule {
@@ -1301,6 +1341,13 @@ impl Config {
             if parse_clock(value).is_none() {
                 bail!("night.{key}: `{value}` is not a time of day (HH:MM)");
             }
+        }
+        if self.sunlight.off_lux >= self.sunlight.on_lux {
+            bail!(
+                "sunlight.off_lux ({}) must be below sunlight.on_lux ({})",
+                self.sunlight.off_lux,
+                self.sunlight.on_lux
+            );
         }
 
         let menu = &self.menu;
@@ -1388,6 +1435,7 @@ impl Config {
                     Some(o) if !(0.0..=1.0).contains(&o) => anyhow::bail!("window rule opacity {o}: from 0.2 to 1.0"),
                     o => o.map(|o| o.clamp(MIN_OPACITY, 1.0)),
                 },
+                invert: rule.invert,
             });
         }
 
@@ -1503,6 +1551,11 @@ impl Config {
         self.output_config(connector, description).and_then(|o| o.night).unwrap_or(true)
     }
 
+    /// Whether sunlight mode may invert this output's colours (`[[output]] sunlight`).
+    pub fn output_sunlight(&self, connector: &str, description: &str) -> bool {
+        self.output_config(connector, description).and_then(|o| o.sunlight).unwrap_or(true)
+    }
+
     /// Whether touch on this output is used (`[[output]] touch`).
     pub fn output_touch(&self, connector: &str, description: &str) -> bool {
         self.output_config(connector, description).and_then(|o| o.touch).unwrap_or(true)
@@ -1566,6 +1619,28 @@ mod tests {
         assert_eq!(config.compiled.binds.len(), 1);
         assert_eq!(config.compiled.problems.len(), 2);
         assert!(config.compiled.problems.iter().any(|p| p.contains("no-such-action")));
+    }
+
+    #[test]
+    fn sunlight_settings() {
+        let config = Config::parse("", None).unwrap();
+        assert_eq!(config.sunlight, SunlightConfig::default());
+        assert!(config.sunlight.auto && config.sunlight.keep_video && config.sunlight.max_brightness);
+        assert!(config.output_sunlight("eDP-1", ""));
+        let config = Config::parse(
+            "[sunlight]\non_lux = 5000\noff_lux = 1000\nhold = 600\n[[output]]\nmatch = \"eDP-1\"\nsunlight = false\n\
+             [[window_rule]]\napp_id = \"^mpv$\"\ninvert = false\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!((config.sunlight.on_lux, config.sunlight.off_lux), (5000, 1000));
+        // A hold of ten minutes is held to a minute.
+        assert_eq!(config.sunlight.hold(), std::time::Duration::from_secs(60));
+        assert!(!config.output_sunlight("eDP-1", "") && config.output_sunlight("DP-1", ""));
+        assert_eq!(config.compiled.rules[0].invert, Some(false));
+        // Back to normal has to be darker than inverted.
+        assert!(Config::parse("[sunlight]\non_lux = 400\noff_lux = 400\n", None).is_err());
+        assert!(Config::parse("[sunlight]\ninvert = true\n", None).is_err());
     }
 
     #[test]

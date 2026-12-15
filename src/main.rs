@@ -21,6 +21,7 @@ mod services;
 mod screenshot;
 mod spawn;
 mod state;
+mod sunlight;
 mod theme;
 mod ui;
 mod wm;

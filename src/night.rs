@@ -362,8 +362,12 @@ impl State {
             return;
         }
         if self.rini.gamma_state.has_client(&name) {
-            // A client holds it without a ramp yet: it's still as it came.
+            // A client holds it without a ramp yet: it's still as it came (put back when the
+            // CRTC lost it, with sunlight mode's inversion).
             self.rini.night.applied.remove(&name);
+            if force && let Err(err) = self.backend.set_gamma(output, None) {
+                warn!("re-applying gamma on {name} failed: {err:#}");
+            }
             return;
         }
         let wanted = match self.night_for(output) {
@@ -409,6 +413,8 @@ impl State {
             self.apply_gamma(output, false);
             statuses.insert(output.name(), self.night_for(output));
         }
+        // Monitors, gamma clients and the config change here too: sunlight mode follows.
+        self.sunlight_apply();
         let lb = &mut self.rini;
         lb.night.applied.retain(|name, _| statuses.contains_key(name));
         let shown = (plan.active, target);

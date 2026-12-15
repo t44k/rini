@@ -328,8 +328,16 @@ impl Rini {
             let draw_cursor = s.session.draw_cursor();
             match t {
                 Target::Output(_) => {
-                    let view: Vec<&OutputElements> =
-                        elements.iter().filter(|e| draw_cursor || e.kind() != Kind::Cursor).collect();
+                    // A held-still screen's picture as it really looks (sunlight mode's).
+                    let plain_picture = self.frozen_plain_element(output);
+                    let view: Vec<&OutputElements> = elements
+                        .iter()
+                        .filter(|e| draw_cursor || e.kind() != Kind::Cursor)
+                        .map(|e| match (e, &plain_picture) {
+                            (OutputElements::Frozen(_), Some(plain)) => plain,
+                            _ => e,
+                        })
+                        .collect();
                     s.note_damage(&view);
                     if !frozen {
                         complete(&loop_handle, renderer, s, background, &view, target);
@@ -499,12 +507,15 @@ fn complete_when_ready(
 /// Draws `elements` (front to back) over `area`, bottom first, letting framebuffer effects (the
 /// blur behind windows) copy what's under them before they draw, which smithay's
 /// `draw_render_elements` doesn't; `effects` keeps what they made for the next capture.
+/// `plain`: for a picture no inverted gamma table turns back, surfaces sunlight mode spares are
+/// drawn as they are.
 pub(crate) fn draw_elements(
     frame: &mut GlesFrame<'_, '_>,
     scale: f64,
     elements: &[&OutputElements],
     area: Rectangle<i32, Physical>,
     effects: &mut HashMap<Id, UserDataMap>,
+    plain: bool,
 ) -> Result<(), GlesError> {
     let mut seen = HashSet::new();
     for element in elements.iter().rev() {
@@ -517,7 +528,11 @@ pub(crate) fn draw_elements(
             element.capture_framebuffer(frame, element.src(), geometry, cache)?;
             element.draw(frame, element.src(), geometry, &damage, &[], Some(cache))?;
         } else {
-            element.draw(frame, element.src(), geometry, &damage, &[], None)?;
+            match element {
+                OutputElements::Spared(e) if plain => e.draw_plain(frame, e.src(), geometry, &damage, &[], None)?,
+                OutputElements::Clipped(e) if plain => e.draw_plain(frame, e.src(), geometry, &damage, &[], None)?,
+                _ => element.draw(frame, element.src(), geometry, &damage, &[], None)?,
+            }
         }
     }
     effects.retain(|id, _| seen.contains(id));
@@ -545,7 +560,7 @@ fn draw_into_buffer(
         let mut target = renderer.bind(&mut dmabuf)?;
         let mut f = renderer.render(&mut target, size, Transform::Normal)?;
         f.clear(clear, &full)?;
-        draw_elements(&mut f, scale, elements, full[0], effects)?;
+        draw_elements(&mut f, scale, elements, full[0], effects, true)?;
         return Ok(f.finish()?);
     }
 
@@ -560,7 +575,7 @@ fn draw_into_buffer(
         {
             let mut f = renderer.render(&mut target, size, Transform::Normal)?;
             f.clear(clear, &full)?;
-            draw_elements(&mut f, scale, elements, full[0], effects)?;
+            draw_elements(&mut f, scale, elements, full[0], effects, true)?;
             let _ = f.finish()?;
         }
         let mapping = renderer.copy_framebuffer(&target, Rectangle::from_size(buffer_size), Fourcc::Argb8888)?;
