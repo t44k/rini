@@ -348,6 +348,15 @@ impl State {
         }
     }
 
+    /// Puts a gamma table on `output`. In HDR it goes on with the last pass of the next frame.
+    pub fn set_gamma(&mut self, output: &Output, ramp: Option<&[u16]>) -> anyhow::Result<()> {
+        self.backend.set_gamma(output, ramp)?;
+        if self.backend.hdr_enabled(output) {
+            self.rini.queue_redraw(output);
+        }
+        Ok(())
+    }
+
     /// Sets `output`'s gamma table: a client's ramp, else night light's, else as it came.
     /// `force` sets it even if nothing seems to have changed (the CRTC lost it, or a client's
     /// ramp is still on it).
@@ -356,7 +365,7 @@ impl State {
         let Some(size) = self.backend.gamma_size(output) else { return };
         if let Some(ramp) = self.rini.gamma_state.client_ramp(&name) {
             self.rini.night.applied.remove(&name);
-            if force && let Err(err) = self.backend.set_gamma(output, Some(&ramp)) {
+            if force && let Err(err) = self.set_gamma(output, Some(&ramp)) {
                 warn!("re-applying gamma on {name} failed: {err:#}");
             }
             return;
@@ -365,7 +374,7 @@ impl State {
             // A client holds it without a ramp yet: it's still as it came (put back when the
             // CRTC lost it, with sunlight mode's inversion).
             self.rini.night.applied.remove(&name);
-            if force && let Err(err) = self.backend.set_gamma(output, None) {
+            if force && let Err(err) = self.set_gamma(output, None) {
                 warn!("re-applying gamma on {name} failed: {err:#}");
             }
             return;
@@ -379,8 +388,8 @@ impl State {
             return;
         }
         let result = match wanted {
-            Some(k) => self.backend.set_gamma(output, Some(&ramp(size as usize, kelvin_rgb(k)))),
-            None => self.backend.set_gamma(output, None),
+            Some(k) => self.set_gamma(output, Some(&ramp(size as usize, kelvin_rgb(k)))),
+            None => self.set_gamma(output, None),
         };
         match result {
             Ok(()) => match wanted {

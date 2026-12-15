@@ -128,6 +128,13 @@ impl crate::state::Rini {
             .is_some_and(|w| matches!(window_content_type(&w.window), "game" | "video"))
     }
 
+    /// Whether on-demand HDR is wanted on `output`: a fullscreen window on it shows an HDR
+    /// picture (no client can say so yet).
+    pub fn hdr_wanted(&self, output: &smithay::output::Output) -> bool {
+        let _ = output;
+        false
+    }
+
     /// Offers explicit sync (linux-drm-syncobj) through `device`, when its driver can turn sync
     /// points into eventfds: Vulkan and GL clients (games, browsers) then hand over each frame
     /// with a timeline point instead of the buffer's implicit fence.

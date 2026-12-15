@@ -76,7 +76,16 @@ impl State {
                 }
                 self.do_action(action, time);
             }
-            Some(Some(KeyAction::ChangeVt(vt))) => self.backend.change_vt(vt),
+            Some(Some(KeyAction::ChangeVt(vt))) => {
+                if self.backend.change_vt(vt) {
+                    // Still here (that VT was this one, say): the picture as it goes out now, and
+                    // HDR again once no switch can be coming.
+                    for output in self.rini.outputs.iter().map(|o| o.output.clone()).collect::<Vec<_>>() {
+                        self.rini.queue_redraw(&output);
+                        self.rini.redraw_after(&output, crate::backend::udev::VT_SWITCH + std::time::Duration::from_millis(20));
+                    }
+                }
+            }
             _ => (),
         }
     }

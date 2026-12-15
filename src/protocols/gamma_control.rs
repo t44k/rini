@@ -126,7 +126,7 @@ impl Dispatch2<ZwlrGammaControlV1, State> for ControlData {
             zwlr_gamma_control_v1::Request::SetGamma { fd } => {
                 let size = state.backend.gamma_size(&output).unwrap_or(0) as usize;
                 let ramp = read_ramp(fd, size);
-                match ramp.and_then(|ramp| state.backend.set_gamma(&output, Some(&ramp)).map(|()| ramp)) {
+                match ramp.and_then(|ramp| state.set_gamma(&output, Some(&ramp)).map(|()| ramp)) {
                     Ok(ramp) => {
                         if let Some(control) = state.rini.gamma_state.controls.get_mut(&name) {
                             control.ramp = Some(ramp);

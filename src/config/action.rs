@@ -290,6 +290,14 @@ pub enum SunlightCmd {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrCmd {
+    /// On or off by hand (`None`: the other way from now).
+    Set(Option<bool>),
+    /// Back to the monitor's `hdr` setting.
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toggle {
     On,
     Off,
@@ -499,6 +507,8 @@ pub enum Action {
     /// `sunlight [on|off|toggle|auto]`: inverted colours by hand until the light next changes
     /// (alone: toggle); `auto` goes back to the light sensor.
     Sunlight(SunlightCmd),
+    /// `hdr [on|off|toggle|auto]`: HDR on the focused monitor by hand, or (auto) by its setting.
+    Hdr(HdrCmd),
     /// `notifications dnd [on|off|toggle]`, `clear`, `dismiss [id]`, `invoke <id> [action]`,
     /// `take-over`.
     Notifications(NotifyAction),
@@ -982,6 +992,13 @@ impl Action {
                 Some("auto") => SunlightCmd::Auto,
                 Some(other) => bail!("`sunlight` takes on, off, toggle or auto, not `{other}`"),
             }),
+            "hdr" => Action::Hdr(match arg(0) {
+                Some("on") => HdrCmd::Set(Some(true)),
+                Some("off") => HdrCmd::Set(Some(false)),
+                Some("toggle") | None => HdrCmd::Set(None),
+                Some("auto") => HdrCmd::Auto,
+                Some(other) => bail!("`hdr` takes on, off, toggle or auto, not `{other}`"),
+            }),
             "clipboard" => {
                 let nth = || -> anyhow::Result<ClipRef> {
                     let n = arg(1).map_or(Ok(1), |n| n.parse::<usize>()).context("`clipboard` takes a position (1 is the newest)")?;
@@ -1203,6 +1220,11 @@ mod tests {
         assert_eq!(Action::parse("sunlight off").unwrap(), Action::Sunlight(SunlightCmd::Set(Some(false))));
         assert_eq!(Action::parse("sunlight auto").unwrap(), Action::Sunlight(SunlightCmd::Auto));
         assert!(Action::parse("sunlight bright").is_err());
+        assert_eq!(Action::parse("hdr").unwrap(), Action::Hdr(HdrCmd::Set(None)));
+        assert_eq!(Action::parse("hdr on").unwrap(), Action::Hdr(HdrCmd::Set(Some(true))));
+        assert_eq!(Action::parse("hdr off").unwrap(), Action::Hdr(HdrCmd::Set(Some(false))));
+        assert_eq!(Action::parse("hdr auto").unwrap(), Action::Hdr(HdrCmd::Auto));
+        assert!(Action::parse("hdr10").is_err() && Action::parse("hdr bright").is_err());
         assert_eq!(Action::parse("touch tap 10 20.5").unwrap(), Action::Touch(TouchCmd::Tap(10.0, 20.5)));
         assert_eq!(Action::parse("touch down 1 10 20").unwrap(), Action::Touch(TouchCmd::Down(1, 10.0, 20.0)));
         assert_eq!(Action::parse("touch move 1 15 25").unwrap(), Action::Touch(TouchCmd::Move(1, 15.0, 25.0)));

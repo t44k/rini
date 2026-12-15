@@ -21,6 +21,7 @@ impl State {
                 | Action::Lid(_)
                 | Action::Player(_)
                 | Action::Sunlight(_)
+                | Action::Hdr(_)
                 | Action::Session(SessionAction::Suspend | SessionAction::Reboot | SessionAction::PowerOff)
         );
         if lb.is_locked() && !allowed_locked {
@@ -203,6 +204,21 @@ impl State {
                 match cmd {
                     SunlightCmd::Set(on) => self.set_sunlight(on, false),
                     SunlightCmd::Auto => self.set_sunlight(None, true),
+                }
+            }
+            Action::Hdr(cmd) => {
+                use crate::config::action::HdrCmd;
+                let Some(output) = lb.focused_output.clone() else { return };
+                let cmd = match cmd {
+                    HdrCmd::Set(on) => Some(on),
+                    HdrCmd::Auto => None,
+                };
+                match self.backend.hdr_by_hand(&output, cmd) {
+                    Ok(()) => self.rini.queue_redraw(&output),
+                    Err(err) => {
+                        tracing::warn!("{err:#}");
+                        crate::spawn::notify("No HDR", &format!("{err:#}"));
+                    }
                 }
             }
             Action::Player(cmd) => lb.player_cmd(cmd),

@@ -2104,6 +2104,7 @@ dependencies = [
  "image",
  "inotify",
  "libc",
+ "libdisplay-info",
  "material-colors",
  "pam-client",
  "pango",

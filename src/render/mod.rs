@@ -6,6 +6,7 @@ pub mod blur;
 pub mod blur_gl;
 pub mod clipped;
 pub mod freeze;
+pub mod hdr;
 mod overlay;
 mod rail;
 pub mod shaders;

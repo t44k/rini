@@ -265,7 +265,9 @@ fn run(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
-    event_loop.run(None, &mut state, |state| state.refresh_and_flush())?;
+    let ran = event_loop.run(None, &mut state, |state| state.refresh_and_flush());
+    state.backend.shutdown();
+    ran?;
     // Whatever the reason for leaving, the notification and clipboard histories get written.
     state.rini.save_history();
     state.rini.save_clipboard();

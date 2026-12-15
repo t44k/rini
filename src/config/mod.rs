@@ -315,6 +315,10 @@ pub struct OutputConfig {
     /// Variable refresh rate: true or false, or "on-demand" (on while a fullscreen window
     /// shows, or the focused window says it's a game or a video).
     pub vrr: Option<crate::backend::vrr::VrrSetting>,
+    /// HDR: true or false, or "on-demand" (on while a fullscreen window shows an HDR picture).
+    pub hdr: Option<crate::backend::hdr::HdrSetting>,
+    /// How bright white is in HDR, in cd/m² (a laptop's panel: by its backlight; else 203).
+    pub sdr_white: Option<f64>,
     /// The menu island and rail on this output at start: full, compact or hidden
     /// (`[layout.rail] mode` by default).
     pub rail: Option<RailMode>,
@@ -1342,6 +1346,13 @@ impl Config {
                 bail!("night.{key}: `{value}` is not a time of day (HH:MM)");
             }
         }
+        for output in &self.output {
+            if let Some(white) = output.sdr_white
+                && !(20.0..=1000.0).contains(&white)
+            {
+                bail!("[[output]] {}: sdr_white is from 20 to 1000 cd/m², not {white}", output.match_);
+            }
+        }
         if self.sunlight.off_lux >= self.sunlight.on_lux {
             bail!(
                 "sunlight.off_lux ({}) must be below sunlight.on_lux ({})",
@@ -1619,6 +1630,19 @@ mod tests {
         assert_eq!(config.compiled.binds.len(), 1);
         assert_eq!(config.compiled.problems.len(), 2);
         assert!(config.compiled.problems.iter().any(|p| p.contains("no-such-action")));
+    }
+
+    #[test]
+    fn hdr_settings() {
+        use crate::backend::hdr::HdrSetting;
+        let hdr = |text: &str| Config::parse(&format!("[[output]]\nmatch = \"eDP-1\"\n{text}\n"), None);
+        let of = |text: &str| hdr(text).unwrap().output_config("eDP-1", "").unwrap().hdr;
+        assert_eq!(of(""), None);
+        assert_eq!(of("hdr = \"on-demand\""), Some(HdrSetting::OnDemand));
+        assert_eq!(of("hdr = true"), Some(HdrSetting::On));
+        assert!(hdr("hdr = \"maybe\"").is_err());
+        assert_eq!(hdr("sdr_white = 250").unwrap().output[0].sdr_white, Some(250.0));
+        assert!(hdr("sdr_white = 5").is_err() && hdr("sdr_white = 4000").is_err());
     }
 
     #[test]

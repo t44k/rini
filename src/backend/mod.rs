@@ -1,3 +1,5 @@
+pub mod demand;
+pub mod hdr;
 pub mod headless;
 pub mod udev;
 pub mod vrr;
@@ -43,6 +45,43 @@ impl Backend {
         match self {
             Backend::Udev(udev) => udev.vrr_info(output),
             _ => None,
+        }
+    }
+
+    /// An output's HDR: what it can do, what's asked for and what it is (`None`: it has none).
+    pub fn hdr_info(&self, output: &Output) -> Option<hdr::HdrInfo> {
+        match self {
+            Backend::Udev(udev) => udev.hdr_info(output),
+            Backend::Headless(headless) => headless.hdr_info(output),
+            Backend::Winit(_) => None,
+        }
+    }
+
+    /// Whether an output is in HDR now.
+    pub fn hdr_enabled(&self, output: &Output) -> bool {
+        self.hdr_info(output).is_some_and(|i| i.enabled)
+    }
+
+    /// HDR by hand on an output: on, off, the other way from now, or (`None`) back to its
+    /// setting. It switches with the next frame.
+    pub fn hdr_by_hand(&mut self, output: &Output, cmd: Option<Option<bool>>) -> anyhow::Result<()> {
+        let hdr = match self {
+            Backend::Udev(udev) => udev.hdr_mut(output),
+            Backend::Headless(headless) => headless.hdr_mut(output),
+            Backend::Winit(_) => None,
+        };
+        let hdr = hdr.ok_or_else(|| anyhow::anyhow!("{} can't be switched to HDR", output.name()))?;
+        if hdr.policy.support != hdr::HdrSupport::Supported {
+            anyhow::bail!("{} can't show HDR ({})", output.name(), hdr.policy.support.name());
+        }
+        hdr.policy.by_hand(cmd);
+        Ok(())
+    }
+
+    /// Leaves the monitors as they're expected to be without rini (it quits).
+    pub fn shutdown(&mut self) {
+        if let Backend::Udev(udev) = self {
+            udev.leave_hdr();
         }
     }
 
@@ -93,9 +132,11 @@ impl Backend {
         }
     }
 
-    pub fn change_vt(&mut self, vt: i32) {
-        if let Backend::Udev(udev) = self {
-            udev.change_vt(vt);
+    /// Returns whether an output left HDR for it (see `UdevBackend::change_vt`).
+    pub fn change_vt(&mut self, vt: i32) -> bool {
+        match self {
+            Backend::Udev(udev) => udev.change_vt(vt),
+            _ => false,
         }
     }
 
@@ -113,8 +154,10 @@ impl Backend {
     }
 
     pub fn config_changed(&mut self, lb: &mut Rini) {
-        if let Backend::Udev(udev) = self {
-            udev.config_changed(lb);
+        match self {
+            Backend::Udev(udev) => udev.config_changed(lb),
+            Backend::Headless(headless) => headless.configure(&lb.config),
+            Backend::Winit(_) => (),
         }
     }
 

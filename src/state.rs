@@ -731,6 +731,17 @@ impl Rini {
         }
     }
 
+    /// Draws `output` again after `delay`, whether or not anything changes till then.
+    pub fn redraw_after(&mut self, output: &Output, delay: Duration) {
+        let output = output.downgrade();
+        let _ = self.loop_handle.insert_source(Timer::from_duration(delay), move |_, _, state| {
+            if let Some(output) = output.upgrade() {
+                state.rini.queue_redraw(&output);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
     pub fn queue_redraw_all(&mut self) {
         for os in &mut self.outputs {
             os.redraw = std::mem::take(&mut os.redraw).queue();

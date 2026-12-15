@@ -272,6 +272,68 @@ void main() {
 }
 "#;
 
+/// The scene of an output in HDR (its own primaries, gamma 2.2, 1.0 for SDR white) turned into
+/// what goes to the monitor: PQ in BT.2020. `white` and `peak` are parts of PQ's 10 000 cd/m².
+/// `ramp` is the gamma table the CRTC would have had, `ramp_entries` long (0: none); above white
+/// it goes on by what it does to white (`ramp_top`). `color::OutputColor::encode` is the same sum.
+const HDR_OUTPUT: &str = r#"
+#version 100
+
+//_DEFINES_
+
+#if defined(EXTERNAL)
+#extension GL_OES_EGL_image_external : require
+#endif
+
+precision highp float;
+#if defined(EXTERNAL)
+uniform samplerExternalOES tex;
+#else
+uniform sampler2D tex;
+#endif
+
+uniform float alpha;
+varying vec2 v_coords;
+
+#if defined(DEBUG_FLAGS)
+uniform float tint;
+#endif
+
+uniform mat3 to_bt2020;
+uniform float white;
+uniform float peak;
+uniform sampler2D ramp;
+uniform float ramp_entries;
+uniform vec3 ramp_top;
+
+vec3 pq(vec3 light) {
+    vec3 y = pow(light, vec3(0.1593017578125));
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), vec3(78.84375));
+}
+
+void main() {
+    vec3 c = texture2D(tex, v_coords).rgb;
+    if (ramp_entries > 0.0) {
+        vec3 at = (clamp(c, 0.0, 1.0) * (ramp_entries - 1.0) + 0.5) / ramp_entries;
+        vec3 inside = vec3(
+            texture2D(ramp, vec2(at.r, 0.5)).r,
+            texture2D(ramp, vec2(at.g, 0.5)).g,
+            texture2D(ramp, vec2(at.b, 0.5)).b
+        );
+        vec3 outside = c * ramp_top;
+        vec3 is_outside = max(step(1.0, c), vec3(1.0) - step(0.0, c));
+        c = mix(inside, outside, is_outside);
+    }
+    vec3 light = sign(c) * pow(abs(c), vec3(2.2));
+    light = clamp(to_bt2020 * light * white, 0.0, peak);
+    gl_FragColor = vec4(pq(light), 1.0) * alpha;
+#if defined(DEBUG_FLAGS)
+    if (tint == 1.0)
+        gl_FragColor = vec4(0.0, 0.2, 0.0, 0.2) + gl_FragColor * 0.8;
+#endif
+}
+"#;
+
 pub struct Shaders {
     pub thumbnail: GlesPixelProgram,
     pub border: GlesPixelProgram,
@@ -279,6 +341,7 @@ pub struct Shaders {
     pub inverted_surface: GlesTexProgram,
     pub blur_show: GlesPixelProgram,
     pub blur_behind: GlesPixelProgram,
+    pub hdr_output: GlesTexProgram,
 }
 
 impl Shaders {
@@ -330,7 +393,18 @@ impl Shaders {
                 UniformName::new("notch", UniformType::_2f),
             ],
         )?;
-        Ok(Shaders { thumbnail, border, clipped_surface, inverted_surface, blur_show, blur_behind })
+        let hdr_output = renderer.compile_custom_texture_shader(
+            HDR_OUTPUT,
+            &[
+                UniformName::new("to_bt2020", UniformType::Matrix3x3),
+                f("white"),
+                f("peak"),
+                UniformName::new("ramp", UniformType::_1i),
+                f("ramp_entries"),
+                UniformName::new("ramp_top", UniformType::_3f),
+            ],
+        )?;
+        Ok(Shaders { thumbnail, border, clipped_surface, inverted_surface, blur_show, blur_behind, hdr_output })
     }
 
     /// The programs for this renderer's GL context, compiled on first use.

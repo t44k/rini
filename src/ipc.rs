@@ -306,6 +306,8 @@ impl State {
                             "touch": lb.touch_enabled(&os.output),
                             "vrr": backend.vrr_info(&os.output),
                             "vrr_wanted": lb.vrr_wanted(&os.output),
+                            "hdr": backend.hdr_info(&os.output).map(|i| i.json()),
+                            "hdr_wanted": lb.hdr_wanted(&os.output),
                             "island": lb.island_snapshot(&os.output),
                         })
                     })

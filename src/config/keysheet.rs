@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use smithay::input::keyboard::{Keysym, xkb};
 
 use super::action::{BacklightCmd, LayoutCmd, OpacityCmd, 
-    Action, ClipAction, ClipRef, DEFAULT_SPECIAL, Direction, ExpandCmd, GroupCmd, KeysCmd, MediaAction, NightCmd, NotifyAction, SunlightCmd,
+    Action, ClipAction, ClipRef, DEFAULT_SPECIAL, Direction, ExpandCmd, GroupCmd, HdrCmd, KeysCmd, MediaAction, NightCmd, NotifyAction, SunlightCmd,
     OutputTarget, OverviewCmd, PickCmd, PlaceCmd, SetTarget, Shortcut, ShotTarget, StageCmd, SwitcherCmd, Toggle,
     WorkspaceTarget,
 };
@@ -425,6 +425,17 @@ pub fn describe(action: &Action, specials: &HashMap<String, String>) -> Option<D
             .into(),
         ),
         Action::Sunlight(SunlightCmd::Auto) => one(Session, 35, "Sunlight mode by the light sensor".into()),
+        Action::Hdr(HdrCmd::Set(on)) => one(
+            Session,
+            36,
+            match on {
+                None => "HDR on this monitor, on or off",
+                Some(true) => "HDR on, on this monitor",
+                Some(false) => "HDR off, on this monitor",
+            }
+            .into(),
+        ),
+        Action::Hdr(HdrCmd::Auto) => one(Session, 36, "HDR by the monitor's setting".into()),
         Action::PowerProfile(None) => one(Session, 34, "The next power profile".into()),
         Action::PowerProfile(Some(name)) => one(Session, 34, format!("Power profile: {name}")),
         Action::WindowSettings => one(Windows, 61, "The window's settings (its rule)".into()),

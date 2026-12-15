@@ -5,52 +5,12 @@
 
 use std::time::{Duration, Instant};
 
-use serde::de::{self, Deserializer};
-use serde::Deserialize;
+/// `[[output]] vrr`.
+pub use super::demand::Demand as VrrSetting;
 
 /// Whatever was wanted turns VRR off only after this long without it: Alt+Tab, a slide or a
 /// moment's overlay doesn't flicker it.
 pub const OFF_AFTER: Duration = Duration::from_secs(1);
-
-/// `[[output]] vrr`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VrrSetting {
-    #[default]
-    Off,
-    On,
-    OnDemand,
-}
-
-impl VrrSetting {
-    pub fn name(self) -> &'static str {
-        match self {
-            VrrSetting::Off => "off",
-            VrrSetting::On => "on",
-            VrrSetting::OnDemand => "on-demand",
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for VrrSetting {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            Bool(bool),
-            Text(String),
-        }
-        Ok(match Raw::deserialize(d)? {
-            Raw::Bool(true) => VrrSetting::On,
-            Raw::Bool(false) => VrrSetting::Off,
-            Raw::Text(text) => match text.as_str() {
-                "on" => VrrSetting::On,
-                "off" => VrrSetting::Off,
-                "on-demand" => VrrSetting::OnDemand,
-                other => return Err(de::Error::custom(format!("`vrr` is true, false, \"on\", \"off\" or \"on-demand\", not `{other}`"))),
-            },
-        })
-    }
-}
 
 /// What a monitor can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +83,7 @@ impl VrrPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
 
     fn parse(text: &str) -> Result<VrrSetting, String> {
         #[derive(Deserialize)]

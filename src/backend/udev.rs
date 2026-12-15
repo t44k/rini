@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use smithay::backend::allocator::Fourcc;
@@ -19,8 +19,11 @@ use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+use smithay::backend::renderer::element::{Id, Kind, RenderElement, RenderElementStates};
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{ImportDma, ImportMemWl};
+use smithay::backend::renderer::utils::CommitCounter;
+use smithay::backend::renderer::{Color32F, ImportDma, ImportMemWl};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend as UdevMonitor, UdevEvent, all_gpus, primary_gpu};
@@ -39,7 +42,7 @@ use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_pre
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{DeviceFd, Transform};
+use smithay::utils::{DeviceFd, Rectangle, Transform};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay::wayland::presentation::Refresh;
 use smithay_drm_extras::display_info;
@@ -50,6 +53,7 @@ use super::{Backend, RenderResult};
 use crate::config::{AccelProfile, Config, OutputConfig};
 use crate::render::OutputElements;
 use crate::services::{BluetoothCmd, ServiceCmd};
+use crate::backend::hdr::{self, Backlight, HdrDisplay, HdrInfo, HdrProps, HdrSetting, HdrSupport, OutputHdr};
 use crate::backend::vrr::{VrrPolicy, VrrSetting, VrrSupport};
 use crate::state::{Rini, State};
 
@@ -60,6 +64,10 @@ type Surface = DrmOutput<Allocator, Exporter, Option<OutputPresentationFeedback>
 
 /// 8-bit formats only: the most compatible choice for direct scanout of client buffers.
 const COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
+/// How long a switch to another VT may take to come (or not to).
+pub const VT_SWITCH: Duration = Duration::from_secs(2);
+/// What the picture goes to the screen in while an output is in HDR: PQ needs 10 bits.
+const HDR_FORMATS: [Fourcc; 4] = [Fourcc::Argb2101010, Fourcc::Abgr2101010, Fourcc::Xrgb2101010, Fourcc::Xbgr2101010];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UdevOutputId {
@@ -85,6 +93,13 @@ struct OutputSurface {
     vrr: VrrPolicy,
     /// The frame waiting for its vblank went out with VRR on.
     vrr_submitted: bool,
+    hdr: OutputHdr,
+    /// The connector's HDR properties, where the driver has them.
+    hdr_props: Option<HdrProps>,
+    /// The picture went black for a switch to this: HDR, or back.
+    hdr_switching: Option<bool>,
+    /// The format the picture goes out in without HDR.
+    sdr_format: Fourcc,
 }
 
 struct Gpu {
@@ -106,6 +121,8 @@ pub struct UdevBackend {
     primary: DrmNode,
     devices: Vec<libinput::Device>,
     dh: DisplayHandle,
+    /// HDR stays off till then: the session is about to go to another VT.
+    no_hdr_until: Option<Instant>,
 }
 
 impl UdevBackend {
@@ -133,10 +150,18 @@ impl UdevBackend {
         }
     }
 
-    pub fn change_vt(&mut self, vt: i32) {
+    /// Returns whether an output left HDR for it: that one needs drawing again if the switch
+    /// comes to nothing.
+    pub fn change_vt(&mut self, vt: i32) -> bool {
+        // By the time the session says it's paused, the GPU takes nothing from us any more.
+        let left = self.leave_hdr();
+        if left {
+            self.no_hdr_until = Some(Instant::now() + VT_SWITCH);
+        }
         if let Err(err) = self.session.change_vt(vt) {
             warn!("couldn't switch to VT {vt}: {err}");
         }
+        left
     }
 
     pub fn set_monitors_active(&mut self, active: bool) {
@@ -181,6 +206,7 @@ impl UdevBackend {
                 continue;
             };
             surface.vrr.set(cfg.vrr.unwrap_or_default());
+            surface.hdr.configure(&cfg);
             let scale = cfg.scale.map(OutputScale::Fractional);
             let transform = cfg.transform.as_deref().and_then(parse_transform);
             let position = cfg.position.map(|[x, y]| (x, y).into());
@@ -212,8 +238,38 @@ impl UdevBackend {
         Some(serde_json::json!({ "setting": v.setting.name(), "support": v.support.name(), "enabled": v.enabled, "failed": v.failed }))
     }
 
+    fn surface(&self, output: &Output) -> Option<&OutputSurface> {
+        self.gpu.as_ref()?.surfaces.values().find(|s| s.output == *output)
+    }
+
+    pub fn hdr_info(&self, output: &Output) -> Option<HdrInfo> {
+        self.surface(output).map(|s| s.hdr.info())
+    }
+
+    pub fn hdr_mut(&mut self, output: &Output) -> Option<&mut OutputHdr> {
+        self.gpu.as_mut()?.surfaces.values_mut().find(|s| s.output == *output).map(|s| &mut s.hdr)
+    }
+
+    /// Puts every output in HDR back to normal at once, for whoever has the screen next. Returns
+    /// whether there was one.
+    pub fn leave_hdr(&mut self) -> bool {
+        let Some(gpu) = &mut self.gpu else { return false };
+        let mut left = false;
+        for surface in gpu.surfaces.values_mut() {
+            surface.hdr_switching = None;
+            if !surface.hdr.policy.enabled {
+                continue;
+            }
+            left = true;
+            if let Err(err) = switch_hdr(&gpu.manager, &gpu.renderer, surface, false) {
+                warn!("couldn't take {} out of HDR: {err:#}", surface.output.name());
+            }
+        }
+        left
+    }
+
     /// Applies a gamma ramp (`None` restores the identity ramp); backwards while sunlight mode
-    /// inverts the output.
+    /// inverts the output. In HDR the last pass applies it, with the next frame.
     pub fn set_gamma(&mut self, output: &Output, ramp: Option<&[u16]>) -> anyhow::Result<()> {
         let gpu = self.gpu.as_mut().context("no gpu")?;
         let id = output.user_data().get::<UdevOutputId>().context("not a drm output")?;
@@ -227,12 +283,15 @@ impl UdevBackend {
         {
             anyhow::bail!("gamma ramp has {} entries, expected {}", ramp.len(), size * 3);
         }
-        write_gamma(gpu.manager.device(), id.crtc, size, ramp, surface.gamma_inverted)?;
+        if !surface.hdr.policy.enabled {
+            write_gamma(gpu.manager.device(), id.crtc, size, ramp, surface.gamma_inverted)?;
+        }
         surface.gamma_base = ramp.map(<[u16]>::to_vec);
         Ok(())
     }
 
-    /// Sunlight mode: puts the output's gamma table on backwards (or forwards again).
+    /// Sunlight mode: puts the output's gamma table on backwards (or forwards again). An output
+    /// in HDR leaves it for that with the next frame, and the table goes on then.
     pub fn set_gamma_inverted(&mut self, output: &Output, inverted: bool) -> anyhow::Result<()> {
         let gpu = self.gpu.as_mut().context("no gpu")?;
         let id = output.user_data().get::<UdevOutputId>().context("not a drm output")?;
@@ -241,7 +300,9 @@ impl UdevBackend {
         if size == 0 {
             anyhow::bail!("output has no gamma table");
         }
-        write_gamma(gpu.manager.device(), id.crtc, size, surface.gamma_base.as_deref(), inverted)?;
+        if !surface.hdr.policy.enabled {
+            write_gamma(gpu.manager.device(), id.crtc, size, surface.gamma_base.as_deref(), inverted)?;
+        }
         surface.gamma_inverted = inverted;
         Ok(())
     }
@@ -318,30 +379,63 @@ impl UdevBackend {
                 }
             }
         }
+
+        // HDR: black, then the switch once that's on screen (it takes a modeset, and the last
+        // picture would show with the wrong colours meanwhile), then the picture again.
+        let now = Instant::now();
+        let hdr_allowed = !surface.gamma_inverted && self.no_hdr_until.is_none_or(|until| now >= until);
+        if let Some(to) = surface.hdr_switching.take() {
+            finish_hdr_switch(&gpu.manager, &gpu.renderer, surface, to);
+        } else if let Some(to) = surface.hdr.policy.decide(lb.hdr_wanted(output), hdr_allowed, now) {
+            if to && let Err(err) = test_hdr(&gpu.manager, surface) {
+                warn!("{} can't go to HDR: {err:#}", output.name());
+                surface.hdr.policy.failed = true;
+            } else {
+                match show_black(surface, &mut gpu.renderer) {
+                    Some(true) => {
+                        surface.hdr_switching = Some(to);
+                        lb.frame_submitted(output);
+                        lb.queue_redraw(output);
+                        return RenderResult::Submitted;
+                    }
+                    // It was black already.
+                    Some(false) => finish_hdr_switch(&gpu.manager, &gpu.renderer, surface, to),
+                    None => return RenderResult::Skipped,
+                }
+            }
+        }
+        if let Some(after) = surface.hdr.wake_in(now) {
+            lb.redraw_after(output, after);
+        }
+
         let elements = lb.output_elements(&mut gpu.renderer, output);
         let clear = lb.config.decoration.background.premultiplied();
-        // Direct scanout of the primary plane and a hardware cursor; overlay planes stay off,
-        // they bring more trouble than savings on most drivers.
-        let flags = FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
-        let result = match surface.drm_output.render_frame(&mut gpu.renderer, &elements, clear, flags) {
-            Ok(result) => result,
-            Err(err) => {
-                warn!("rendering {} failed: {err:?}", output.name());
-                return RenderResult::Skipped;
+        let shown = if surface.hdr.policy.enabled && let Some(color) = surface.hdr.color() {
+            // The scene goes through the last pass whole: no planes but the primary one.
+            let ramp = surface.gamma_base.as_deref();
+            match surface.hdr.scene.draw(&mut gpu.renderer, output, &elements, clear, color, ramp) {
+                Ok((element, states)) => {
+                    show(surface, &mut gpu.renderer, &[element], Color32F::BLACK, FrameFlags::empty()).map(|(empty, _)| (empty, states))
+                }
+                Err(err) => {
+                    warn!("drawing {} in HDR failed, going back: {err:#}", output.name());
+                    surface.hdr.policy.failed = true;
+                    surface.hdr_switching = Some(false);
+                    lb.queue_redraw(output);
+                    None
+                }
             }
+        } else {
+            // Direct scanout of the primary plane and a hardware cursor; overlay planes stay off,
+            // they bring more trouble than savings on most drivers.
+            let flags = FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
+            show(surface, &mut gpu.renderer, &elements, clear, flags)
         };
-        if result.needs_sync()
-            && let PrimaryPlaneElement::Swapchain(element) = &result.primary_element
-            && let Err(err) = element.sync.wait()
-        {
-            warn!("waiting for the frame failed: {err:?}");
-        }
-        lb.update_primary_scanout_output(output, &result.states);
+        let Some((empty, states)) = shown else { return RenderResult::Skipped };
+        lb.update_primary_scanout_output(output, &states);
         if let Some(feedback) = &surface.feedback {
-            lb.send_dmabuf_feedback(output, &feedback.render, &feedback.scanout, &result.states);
+            lb.send_dmabuf_feedback(output, &feedback.render, &feedback.scanout, &states);
         }
-        let empty = result.is_empty;
-        let states = result.states;
         lb.capture_after_render(&mut gpu.renderer, output, &elements, target);
         if empty {
             return RenderResult::NotSubmitted;
@@ -360,6 +454,117 @@ impl UdevBackend {
             }
         }
     }
+}
+
+/// Draws a frame of `elements`, ready to be queued; returns whether nothing changed, and what
+/// became of each of them.
+fn show<E: RenderElement<GlesRenderer>>(
+    surface: &mut OutputSurface,
+    renderer: &mut GlesRenderer,
+    elements: &[E],
+    clear: impl Into<Color32F>,
+    flags: FrameFlags,
+) -> Option<(bool, RenderElementStates)> {
+    let name = surface.output.name();
+    let result = match surface.drm_output.render_frame(renderer, elements, clear, flags) {
+        Ok(result) => result,
+        Err(err) => {
+            warn!("rendering {name} failed: {err:?}");
+            return None;
+        }
+    };
+    if result.needs_sync()
+        && let PrimaryPlaneElement::Swapchain(element) = &result.primary_element
+        && let Err(err) = element.sync.wait()
+    {
+        warn!("waiting for the frame failed: {err:?}");
+    }
+    Some((result.is_empty, result.states))
+}
+
+/// Puts a black frame on an output. Returns whether one was queued (else it was black already);
+/// `None` if it couldn't be.
+fn show_black(surface: &mut OutputSurface, renderer: &mut GlesRenderer) -> Option<bool> {
+    let mode = surface.output.current_mode()?;
+    let size = surface.output.current_transform().transform_size(mode.size);
+    let black =
+        SolidColorRenderElement::new(Id::new(), Rectangle::from_size(size), CommitCounter::default(), Color32F::BLACK, Kind::Unspecified);
+    let (empty, _) = show(surface, renderer, &[black], Color32F::BLACK, FrameFlags::empty())?;
+    if empty {
+        return Some(false);
+    }
+    match surface.drm_output.queue_frame(None) {
+        Ok(()) => {
+            surface.vrr_submitted = surface.vrr.enabled;
+            Some(true)
+        }
+        Err(err) => {
+            warn!("queueing a frame on {} failed: {err:?}", surface.output.name());
+            surface.drm_output.reset_buffers();
+            None
+        }
+    }
+}
+
+/// Whether the driver would take an output to HDR.
+fn test_hdr(manager: &OutputManager, surface: &OutputSurface) -> anyhow::Result<()> {
+    let props = surface.hdr_props.as_ref().context("the driver can't")?;
+    let display = surface.hdr.display.as_ref().context("the monitor can't")?;
+    props.test(manager.device(), display).context("the driver turned it down")
+}
+
+/// The switch itself, once the screen is black. An output that can't go to HDR stays as it was.
+fn finish_hdr_switch(manager: &OutputManager, renderer: &GlesRenderer, surface: &mut OutputSurface, to: bool) {
+    let started = Instant::now();
+    let name = surface.output.name();
+    match switch_hdr(manager, renderer, surface, to) {
+        Ok(()) => info!("{name}: HDR {} (in {:.0} ms)", if to { "on" } else { "off" }, started.elapsed().as_secs_f64() * 1000.0),
+        Err(err) => {
+            warn!("couldn't switch HDR {} on {name}: {err:#}", if to { "on" } else { "off" });
+            surface.hdr.policy.failed = true;
+        }
+    }
+}
+
+/// Takes an output to HDR or back: the format its picture goes out in, what its monitor is told
+/// to expect, and its gamma table. Waits for the modeset.
+fn switch_hdr(manager: &OutputManager, renderer: &GlesRenderer, surface: &mut OutputSurface, to: bool) -> anyhow::Result<()> {
+    let props = surface.hdr_props.as_ref().context("the driver can't")?;
+    let display = surface.hdr.display.as_ref().context("the monitor can't")?;
+    let set_format = |code: Fourcc| {
+        let formats = renderer.egl_context().dmabuf_render_formats();
+        let modifiers: Vec<_> = formats.iter().filter(|f| f.code == code).map(|f| f.modifier).collect();
+        surface
+            .drm_output
+            .with_compositor(|c| c.set_format(manager.allocator().clone(), code, modifiers))
+            .map_err(|err| anyhow!("{code:?}: {err:?}"))
+    };
+    let before = surface.drm_output.format();
+    if to {
+        let mut tried = Vec::new();
+        let found = HDR_FORMATS.iter().any(|code| set_format(*code).map_err(|err| tried.push(format!("{err:#}"))).is_ok());
+        if !found {
+            anyhow::bail!("no 10-bit format works ({})", tried.join(", "));
+        }
+    } else {
+        set_format(surface.sdr_format)?;
+    }
+    if let Err(err) = props.set(manager.device(), to.then_some(display)) {
+        if let Err(err) = set_format(before) {
+            warn!("{}: going back to {err:#}", surface.output.name());
+        }
+        return Err(err).context("telling the monitor");
+    }
+    surface.hdr.policy.enabled = to;
+    if !to {
+        surface.hdr.scene.clear();
+        let size = surface.gamma_size as usize;
+        if size > 0 {
+            let crtc = surface.drm_output.crtc();
+            write_gamma(manager.device(), crtc, size, surface.gamma_base.as_deref(), surface.gamma_inverted)?;
+        }
+    }
+    Ok(())
 }
 
 impl State {
@@ -591,6 +796,15 @@ impl State {
             }
         };
         planes.overlay.clear();
+        // HDR: what the monitor takes, and whether the driver can send it.
+        let hdr_display = info.as_ref().and_then(HdrDisplay::from_edid);
+        let hdr_props = HdrProps::find(drm_device, connector.handle(), crtc);
+        if let Some(props) = hdr_props.as_ref().filter(|p| !p.is_sdr(drm_device)) {
+            info!("{name} was left in HDR: switching it back");
+            if let Err(err) = props.set(drm_device, None) {
+                warn!("couldn't take {name} out of HDR: {err}");
+            }
+        }
         let gamma_size = drm_device.get_crtc(crtc).map(|c| c.gamma_length()).unwrap_or(0);
 
         let drm_output = match gpu.manager.lock().initialize_output::<GlesRenderer, OutputElements>(
@@ -627,6 +841,19 @@ impl State {
             info!("{name}: VRR {} (support: {})", setting.name(), support.name());
         }
         let vrr = VrrPolicy::new(setting, support, enabled);
+        let hdr_support = match (&hdr_display, &hdr_props) {
+            (None, _) => HdrSupport::Monitor,
+            (_, None) => HdrSupport::Driver,
+            _ => HdrSupport::Supported,
+        };
+        let backlight = (hdr_support == HdrSupport::Supported && hdr::is_internal(&name))
+            .then(|| Backlight::open(Path::new("/sys/class/backlight")))
+            .flatten();
+        let hdr = OutputHdr::new(cfg.as_ref(), hdr_support, hdr_display, backlight);
+        if hdr.policy.setting != HdrSetting::Off {
+            info!("{name}: HDR {} (support: {})", hdr.policy.setting.name(), hdr_support.name());
+        }
+        let sdr_format = drm_output.format();
         let feedback = drm_output.with_compositor(|c| {
             surface_dmabuf_feedback(gpu.render_node, gpu.texture_formats.clone(), c.surface())
         });
@@ -644,6 +871,10 @@ impl State {
                 gamma_inverted: false,
                 vrr,
                 vrr_submitted: false,
+                hdr,
+                hdr_props,
+                hdr_switching: None,
+                sdr_format,
             },
         );
         let refresh = Duration::from_secs_f64(1000.0 / f64::from(wl_mode.refresh.max(1)));
@@ -912,7 +1143,7 @@ pub fn init(
     libinput.udev_assign_seat(&seat).map_err(|()| anyhow!("libinput couldn't assign seat {seat}"))?;
     let libinput_backend = LibinputInputBackend::new(libinput.clone());
 
-    let backend = UdevBackend { session, libinput: libinput.clone(), gpu: None, primary, devices: Vec::new(), dh: dh.clone() };
+    let backend = UdevBackend { session, libinput: libinput.clone(), gpu: None, primary, devices: Vec::new(), dh: dh.clone(), no_hdr_until: None };
     let mut state = State::new(
         Backend::Udev(backend),
         dh,
@@ -990,7 +1221,19 @@ pub fn init(
                     }
                     for surface in gpu.surfaces.values_mut() {
                         surface.drm_output.reset_buffers();
+                        // Whoever had the screen meanwhile may have left HDR on.
+                        if let Some(props) = surface.hdr_props.as_ref().filter(|p| !p.is_sdr(gpu.manager.device()))
+                            && !surface.hdr.policy.enabled
+                            && let Err(err) = props.set(gpu.manager.device(), None)
+                        {
+                            warn!("couldn't take {} out of HDR: {err}", surface.output.name());
+                        }
                     }
+                }
+                if let Some(udev) = state.udev() {
+                    // Still on if the session was taken from us without a word.
+                    udev.leave_hdr();
+                    udev.no_hdr_until = None;
                 }
                 state.scan_connectors();
                 state.reapply_gamma();
