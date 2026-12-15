@@ -3,6 +3,7 @@ mod pacing;
 mod capture;
 mod clipboard;
 mod clipview;
+mod color;
 mod config;
 mod cursor;
 mod handlers;
