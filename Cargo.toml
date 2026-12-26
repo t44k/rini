@@ -16,7 +16,7 @@ futures-lite = "2"
 fuzzy-matcher = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libc = "0.2"
-libdisplay-info = { version = "0.3", features = ["v0_2"] }
+libdisplay-info-sys = "0.4"
 inotify = { version = "0.11", default-features = false }
 material-colors = { version = "0.5", features = ["quantize"] }
 pam-client = { version = "0.5", default-features = false }

@@ -10,9 +10,10 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use libdisplay_info::info::Info;
+use libdisplay_info_sys::info as ffi;
 use smithay::reexports::drm::control::atomic::AtomicModeReq;
 use smithay::reexports::drm::control::property::{self, ValueType};
 use smithay::reexports::drm::control::{AtomicCommitFlags, Device as ControlDevice, connector, crtc};
@@ -187,14 +188,18 @@ pub struct HdrDisplay {
 }
 
 impl HdrDisplay {
+    /// What the monitor on `connector` says; `None` when it doesn't take PQ in BT.2020.
+    pub fn for_connector(device: &impl ControlDevice, connector: connector::Handle) -> Option<HdrDisplay> {
+        HdrDisplay::from_edid(&EdidInfo::parse(&edid(device, connector)?)?)
+    }
+
     /// `None` when it doesn't take PQ in BT.2020.
-    pub fn from_edid(info: &Info) -> Option<HdrDisplay> {
-        let hdr = info.hdr_static_metadata();
-        if !(hdr.pq && hdr.type1 && info.supported_signal_colorimetry().bt2020_rgb) {
+    fn from_edid(info: &EdidInfo) -> Option<HdrDisplay> {
+        let (hdr, colorimetry, p) = info.hdr();
+        if !(hdr.pq && hdr.type1 && colorimetry.bt2020_rgb) {
             return None;
         }
-        let p = info.default_color_primaries();
-        let at = |c: libdisplay_info::info::ChromaticityCie1931| [f64::from(c.x), f64::from(c.y)];
+        let at = |c: ffi::di_chromaticity_cie1931| [f64::from(c.x), f64::from(c.y)];
         let primaries = Some(Primaries { r: at(p.primary[0]), g: at(p.primary[1]), b: at(p.primary[2]), w: at(p.default_white) })
             .filter(|c| p.has_primaries && p.has_default_white_point && c.valid())
             .unwrap_or(Primaries::SRGB);
@@ -223,6 +228,51 @@ impl HdrDisplay {
 
     fn metadata(&self) -> HdrOutputMetadata {
         HdrOutputMetadata::pq(self.primaries, self.peak, self.average, self.darkest)
+    }
+}
+
+/// The connector's EDID blob, read as `smithay_drm_extras::display_info::for_connector` reads it.
+fn edid(device: &impl ControlDevice, connector: connector::Handle) -> Option<Vec<u8>> {
+    let props = device.get_properties(connector).ok()?;
+    let (info, value) = props
+        .into_iter()
+        .filter_map(|(handle, value)| Some((device.get_property(handle).ok()?, value)))
+        .find(|(info, _)| info.name().to_str() == Ok("EDID"))?;
+    let blob = info.value_type().convert_value(value).as_blob()?;
+    device.get_property_blob(blob).ok()
+}
+
+/// libdisplay-info's reading of an EDID, asked straight through its C API: libdisplay-info-rs
+/// 0.4 leaves its HDR queries out for libdisplay-info 0.4, which still has them.
+struct EdidInfo(NonNull<ffi::di_info>);
+
+impl EdidInfo {
+    fn parse(edid: &[u8]) -> Option<EdidInfo> {
+        // SAFETY: the pointer and length are one valid slice; the di_info returned (NULL when the
+        // EDID can't be read) is ours, destroyed on drop.
+        NonNull::new(unsafe { ffi::di_info_parse_edid(edid.as_ptr().cast(), edid.len()) }).map(EdidInfo)
+    }
+
+    /// The HDR static metadata, the signal colorimetries taken besides the default one and the
+    /// default one's primaries.
+    fn hdr(&self) -> (ffi::di_hdr_static_metadata, ffi::di_supported_signal_colorimetry, ffi::di_color_primaries) {
+        let info = self.0.as_ptr();
+        // SAFETY: `info` is alive; none of these returns NULL, and what they point at lives as
+        // long as `info`, copied out here.
+        unsafe {
+            (
+                *ffi::di_info_get_hdr_static_metadata(info),
+                *ffi::di_info_get_supported_signal_colorimetry(info),
+                *ffi::di_info_get_default_color_primaries(info),
+            )
+        }
+    }
+}
+
+impl Drop for EdidInfo {
+    fn drop(&mut self) {
+        // SAFETY: made by di_info_parse_edid, destroyed once.
+        unsafe { ffi::di_info_destroy(self.0.as_ptr()) }
     }
 }
 
@@ -526,7 +576,7 @@ mod tests {
                 if info.state() != connector::State::Connected {
                     continue;
                 }
-                let display = smithay_drm_extras::display_info::for_connector(&card, *handle).and_then(|i| HdrDisplay::from_edid(&i));
+                let display = HdrDisplay::for_connector(&card, *handle);
                 let props = HdrProps::find(&card, *handle, resources.crtcs()[0]);
                 println!("{}-{}: {display:?}\n  {props:?}", info.interface().as_str(), info.interface_id());
                 println!("  as without HDR: {:?}", props.map(|p| p.is_sdr(&card)));

@@ -797,7 +797,7 @@ impl State {
         };
         planes.overlay.clear();
         // HDR: what the monitor takes, and whether the driver can send it.
-        let hdr_display = info.as_ref().and_then(HdrDisplay::from_edid);
+        let hdr_display = HdrDisplay::for_connector(drm_device, connector.handle());
         let hdr_props = HdrProps::find(drm_device, connector.handle(), crtc);
         if let Some(props) = hdr_props.as_ref().filter(|p| !p.is_sdr(drm_device)) {
             info!("{name} was left in HDR: switching it back");
