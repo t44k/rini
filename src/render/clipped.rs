@@ -2,15 +2,16 @@
 //! a texture shader that masks everything outside the window's (rounded) geometry. What's
 //! masked is removed from the opaque regions so damage tracking still culls correctly.
 //!
-//! On a monitor sunlight mode inverts, a surface it spares (a video) is drawn inverted here too
-//! (`invert`), for the gamma table to turn back; its commit counter is tagged then
-//! (`render::spared`).
+//! A surface drawn other than as it is (`render::recolored`: colours converted, or inverted for
+//! sunlight mode) is so here too, its commit counter tagged for how.
 
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
 use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer, GlesTexProgram, Uniform, UniformValue};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
 use smithay::backend::renderer::Color32F;
+
+use crate::render::recolored::{self, Look};
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Physical, Point, Rectangle, Scale, Transform};
 
@@ -23,8 +24,9 @@ pub struct ClippedSurfaceElement {
     /// Logical corner radii: top-left, top-right, bottom-right, bottom-left.
     radii: [f64; 4],
     scale: f64,
-    /// Drawn inverted (sunlight mode spares it).
-    invert: bool,
+    look: Look,
+    /// A single-pixel buffer's colour.
+    solid: Option<Color32F>,
 }
 
 impl ClippedSurfaceElement {
@@ -34,14 +36,15 @@ impl ClippedSurfaceElement {
         geometry: Rectangle<i32, Physical>,
         radii: [f64; 4],
         scale: f64,
-        invert: bool,
+        look: Look,
     ) -> Self {
-        ClippedSurfaceElement { inner, program, geometry, radii, scale, invert }
+        let solid = recolored::solid_color(&inner);
+        ClippedSurfaceElement { inner, program, geometry, radii, scale, look, solid }
     }
 
-    /// Clipped but not inverted, for a picture that never goes through an inverted gamma table
-    /// (screenshots, screencasts).
-    pub fn draw_plain(
+    /// Clipped, and drawn as for a picture of its own (`Look::copy`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_copy(
         &self,
         frame: &mut GlesFrame<'_, '_>,
         src: Rectangle<f64, Buffer>,
@@ -49,35 +52,30 @@ impl ClippedSurfaceElement {
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
+        inverted: bool,
     ) -> Result<(), GlesError> {
-        self.draw_with(frame, src, dst, damage, opaque_regions, cache, false)
+        self.draw_as(self.look.copy(inverted), frame, src, dst, damage, opaque_regions, cache)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_with(
+    fn draw_as(
         &self,
+        look: Look,
         frame: &mut GlesFrame<'_, '_>,
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
-        invert: bool,
     ) -> Result<(), GlesError> {
-        if invert && let Some(color) = crate::render::spared::solid_color(&self.inner) {
-            // A single-pixel buffer goes past texture programs (unclipped, as it would anyway).
-            let [r, g, b, a] = color.components();
-            return frame.draw_solid(dst, damage, Color32F::new(a - r, a - g, a - b, a) * self.inner.alpha());
-        }
-        frame.override_default_tex_program(self.program.clone(), self.uniforms(dst, invert));
-        let res = RenderElement::<GlesRenderer>::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache);
-        frame.clear_tex_program_override();
-        res
+        // A single-pixel buffer goes past texture programs (unclipped, as it would anyway).
+        let uniforms = self.uniforms(dst);
+        recolored::draw_looking(&self.inner, self.solid, &self.program, uniforms, look, frame, src, dst, damage, opaque_regions, cache)
     }
 
-    /// Drawn inverted for sunlight mode.
-    pub fn inverts(&self) -> bool {
-        self.invert
+    /// A copy of it differs from what's on screen.
+    pub fn differs_in_copies(&self) -> bool {
+        self.look != self.look.copy(false)
     }
 
     /// Whether this element reaches past the geometry or into a rounded corner (otherwise it can
@@ -92,7 +90,7 @@ impl ClippedSurfaceElement {
         !geometry.contains_rect(elem) || corners(geometry, radii, scale).into_iter().any(|corner| corner.overlaps(elem))
     }
 
-    fn uniforms(&self, dst: Rectangle<i32, Physical>, invert: bool) -> Vec<Uniform<'static>> {
+    fn uniforms(&self, dst: Rectangle<i32, Physical>) -> Vec<Uniform<'static>> {
         // Maps the shader's texture coordinates (spanning `dst`) to normalised window geometry,
         // taken into the space `dst` is drawn in: the output's, unless the surface is drawn
         // rescaled (shrunk, for the blur behind special workspaces).
@@ -123,7 +121,6 @@ impl ClippedSurfaceElement {
             )),
             // Edges are smoothed over a pixel of what's drawn.
             Uniform::new("scale", UniformValue::_1f((self.scale * kx) as f32)),
-            Uniform::new("invert", UniformValue::_1f(if invert { 1.0 } else { 0.0 })),
         ]
     }
 }
@@ -151,7 +148,7 @@ impl Element for ClippedSurfaceElement {
 
     fn current_commit(&self) -> CommitCounter {
         let commit = self.inner.current_commit();
-        if self.invert { crate::render::spared::tagged(commit) } else { commit }
+        if self.look.is_plain() { commit } else { recolored::tagged(commit, self.look.tag()) }
     }
 
     fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
@@ -171,9 +168,9 @@ impl Element for ClippedSurfaceElement {
     }
 
     fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
-        if self.invert {
+        if !self.look.is_plain() {
             let size = self.geometry(scale).size;
-            crate::render::spared::tagged_damage(commit, size, |previous| self.inner.damage_since(scale, previous))
+            recolored::tagged_damage(commit, self.look.tag(), size, |previous| self.inner.damage_since(scale, previous))
         } else {
             self.inner.damage_since(scale, commit)
         }
@@ -214,7 +211,7 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceElement {
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
-        self.draw_with(frame, src, dst, damage, opaque_regions, cache, self.invert)
+        self.draw_as(self.look, frame, src, dst, damage, opaque_regions, cache)
     }
 
     fn underlying_storage(&self, renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {

@@ -117,10 +117,12 @@ impl HdrPolicy {
         Some(OFF_AFTER.saturating_sub(now.duration_since(since)))
     }
 
-    /// A new setting (the config changed): tries again even after a failure.
+    /// A new setting (the config changed): tries again even after a failure, and what was
+    /// switched by hand gives way to it.
     pub fn set(&mut self, setting: HdrSetting) {
         if setting != self.setting {
             self.setting = setting;
+            self.manual = None;
             self.failed = false;
             self.unwanted_since = None;
         }
@@ -132,6 +134,21 @@ impl HdrPolicy {
         self.failed = false;
         self.unwanted_since = None;
     }
+}
+
+/// An output's HDR without its brightness (which takes reading a file): cheap enough for every
+/// pass of the event loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HdrSummary {
+    pub support: HdrSupport,
+    /// Switching failed (till the setting changes or it's asked for by hand).
+    pub failed: bool,
+    /// The setting, or what was asked for by hand.
+    pub effective: HdrSetting,
+    /// It could come up as things are set.
+    pub available: bool,
+    pub enabled: bool,
+    pub display: Option<HdrDisplay>,
 }
 
 /// An output's HDR as the rest of rini sees it.
@@ -348,6 +365,26 @@ impl OutputHdr {
 
     pub fn info(&self) -> HdrInfo {
         HdrInfo::new(&self.policy, self.color())
+    }
+
+    pub fn summary(&self) -> HdrSummary {
+        let policy = &self.policy;
+        HdrSummary {
+            support: policy.support,
+            failed: policy.failed,
+            effective: policy.effective(),
+            available: policy.available(),
+            enabled: policy.enabled,
+            display: self.display,
+        }
+    }
+
+    /// What surfaces on it are converted to this frame: its scene, with room above SDR white
+    /// while it's in HDR (`hdr`: `color()` then). Monitors that say nothing about their colours
+    /// are taken as sRGB.
+    pub fn target(&self, hdr: Option<&OutputColor>) -> crate::color::ColorTarget {
+        let primaries = self.display.map_or(Primaries::SRGB, |d| d.primaries);
+        crate::color::ColorTarget { primaries, headroom: hdr.map_or(1.0, OutputColor::headroom) }
     }
 
     /// When to draw again so that on-demand HDR goes off though nothing changes (`None`: no

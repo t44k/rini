@@ -292,7 +292,7 @@ mod tests {
         let display = unsafe { EGLDisplay::new(GbmDevice::new(file).unwrap()).unwrap() };
         let mut renderer = unsafe { GlesRenderer::new(EGLContext::new(&display).unwrap()).unwrap() };
         let (w, h) = (64, 32);
-        let panel = Primaries { r: [0.6806, 0.3183], g: [0.2197, 0.7246], b: [0.1425, 0.0390], w: [0.3134, 0.3291] };
+        let panel = Primaries { r: [0.6807, 0.3184], g: [0.2197, 0.7246], b: [0.1426, 0.0391], w: [0.3135, 0.3291] };
         let warm: Vec<u16> = crate::night::ramp(1024, [1.0, 0.8, 0.55]);
         // Pictures past white and past the panel's primaries too.
         let colors = [[1.0, 1.0, 1.0], [0.2, 0.5, 0.8], [1.9, 1.7, 1.2], [1.0, -0.2, 0.1], [0.02, 0.01, 0.0]];

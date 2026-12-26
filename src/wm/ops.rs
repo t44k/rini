@@ -181,6 +181,8 @@ impl Rini {
             lid_off: false,
             submitted_locked: false,
             lock_presented: false,
+            color: Default::default(),
+            hdr: None,
         });
         if self.focused_output.is_none() {
             self.focused_output = Some(output.clone());

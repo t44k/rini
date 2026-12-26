@@ -104,6 +104,8 @@ pub fn render_window(
         Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y)).to_f64().to_physical_precise_round(scale);
     let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
         render_elements_from_surface_tree(renderer, &surface, location, scale, 1.0, Kind::Unspecified);
+    // A preview is an 8-bit picture of its own: what said what its colours mean, in sRGB.
+    let elements = super::recolored_surfaces(renderer, &surface, elements, crate::color::ColorTarget::SDR);
 
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let mut texture = match reuse {
@@ -124,7 +126,8 @@ pub fn render_window(
 
 /// Renders a whole output's `elements` (front to back, as composed for it) into a mipmapped
 /// texture `size` big: the share picker's picture of a screen. `plain`: what sunlight mode
-/// spares is drawn as it is (the picture shows on a monitor that isn't inverted).
+/// spares is drawn as it is (the picture shows on a monitor that isn't inverted). Colours that
+/// were converted for the screen are converted for an 8-bit picture.
 pub fn render_elements_copy(
     renderer: &mut GlesRenderer,
     elements: &[&super::OutputElements],
@@ -145,7 +148,8 @@ pub fn render_elements_copy(
         let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
         let full = Rectangle::from_size(size);
         frame.clear(clear, &[full])?;
-        crate::capture::draw_elements(&mut frame, scale, elements, full, &mut std::collections::HashMap::new(), plain)?;
+        let picture = crate::capture::Picture::Copy { inverted: !plain };
+        crate::capture::draw_elements(&mut frame, scale, elements, full, &mut std::collections::HashMap::new(), picture)?;
         let _ = frame.finish()?;
     }
     mipmap(renderer, &texture)?;

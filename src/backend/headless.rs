@@ -108,6 +108,10 @@ impl HeadlessBackend {
         (output == &self.output).then(|| self.hdr.info())
     }
 
+    pub fn hdr_summary(&self, output: &Output) -> Option<super::hdr::HdrSummary> {
+        (output == &self.output).then(|| self.hdr.summary())
+    }
+
     pub fn hdr_mut(&mut self, output: &Output) -> Option<&mut OutputHdr> {
         (output == &self.output).then_some(&mut self.hdr)
     }
@@ -169,6 +173,10 @@ impl HeadlessBackend {
         }
         if let Some(after) = self.hdr.wake_in(now) {
             lb.redraw_after(output, after);
+        }
+        let hdr_color = if self.hdr.policy.enabled { self.hdr.color() } else { None };
+        if let Some(os) = lb.output_state_mut(output) {
+            os.color = self.hdr.target(hdr_color.as_ref());
         }
         let elements = lb.output_elements(&mut self.renderer, output);
         let clear = lb.config.decoration.background.premultiplied();

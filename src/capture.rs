@@ -293,7 +293,13 @@ impl Rini {
         let loc = Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y)).to_f64().to_physical_precise_round(scale);
         let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
             mapped.window.render_elements(renderer, loc, Scale::from(scale), 1.0);
-        out.extend(surfaces.into_iter().map(OutputElements::Surface));
+        match smithay::wayland::seat::WaylandFocus::wl_surface(&mapped.window) {
+            Some(root) => {
+                let root = root.into_owned();
+                out.extend(crate::render::recolored_surfaces(renderer, &root, surfaces, crate::color::ColorTarget::SDR));
+            }
+            None => out.extend(surfaces.into_iter().map(OutputElements::Surface)),
+        }
         out
     }
 
@@ -507,15 +513,15 @@ fn complete_when_ready(
 /// Draws `elements` (front to back) over `area`, bottom first, letting framebuffer effects (the
 /// blur behind windows) copy what's under them before they draw, which smithay's
 /// `draw_render_elements` doesn't; `effects` keeps what they made for the next capture.
-/// `plain`: for a picture no inverted gamma table turns back, surfaces sunlight mode spares are
-/// drawn as they are.
+/// `picture`: what it's for (a copy draws surfaces drawn other than as they are as `Look::copy`
+/// says).
 pub(crate) fn draw_elements(
     frame: &mut GlesFrame<'_, '_>,
     scale: f64,
     elements: &[&OutputElements],
     area: Rectangle<i32, Physical>,
     effects: &mut HashMap<Id, UserDataMap>,
-    plain: bool,
+    picture: Picture,
 ) -> Result<(), GlesError> {
     let mut seen = HashSet::new();
     for element in elements.iter().rev() {
@@ -528,15 +534,29 @@ pub(crate) fn draw_elements(
             element.capture_framebuffer(frame, element.src(), geometry, cache)?;
             element.draw(frame, element.src(), geometry, &damage, &[], Some(cache))?;
         } else {
-            match element {
-                OutputElements::Spared(e) if plain => e.draw_plain(frame, e.src(), geometry, &damage, &[], None)?,
-                OutputElements::Clipped(e) if plain => e.draw_plain(frame, e.src(), geometry, &damage, &[], None)?,
+            match (element, picture) {
+                (OutputElements::Recolored(e), Picture::Copy { inverted }) => {
+                    e.draw_copy(frame, e.src(), geometry, &damage, &[], None, inverted)?
+                }
+                (OutputElements::Clipped(e), Picture::Copy { inverted }) => {
+                    e.draw_copy(frame, e.src(), geometry, &damage, &[], None, inverted)?
+                }
                 _ => element.draw(frame, element.src(), geometry, &damage, &[], None)?,
             }
         }
     }
     effects.retain(|id, _| seen.contains(id));
     Ok(())
+}
+
+/// What a drawing of elements is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Picture {
+    /// What's on screen, for drawing there again (a held-still screen: as many bits as the scene).
+    Screen,
+    /// A picture of its own: 8 bits in sRGB, not inverted unless it's shown on an inverted
+    /// monitor (the share picker's).
+    Copy { inverted: bool },
 }
 
 /// Draws a capture into the frame's buffer. A dmabuf is drawn into directly and the returned
@@ -560,7 +580,7 @@ fn draw_into_buffer(
         let mut target = renderer.bind(&mut dmabuf)?;
         let mut f = renderer.render(&mut target, size, Transform::Normal)?;
         f.clear(clear, &full)?;
-        draw_elements(&mut f, scale, elements, full[0], effects, true)?;
+        draw_elements(&mut f, scale, elements, full[0], effects, Picture::Copy { inverted: false })?;
         return Ok(f.finish()?);
     }
 
@@ -575,7 +595,7 @@ fn draw_into_buffer(
         {
             let mut f = renderer.render(&mut target, size, Transform::Normal)?;
             f.clear(clear, &full)?;
-            draw_elements(&mut f, scale, elements, full[0], effects, true)?;
+            draw_elements(&mut f, scale, elements, full[0], effects, Picture::Copy { inverted: false })?;
             let _ = f.finish()?;
         }
         let mapping = renderer.copy_framebuffer(&target, Rectangle::from_size(buffer_size), Fourcc::Argb8888)?;

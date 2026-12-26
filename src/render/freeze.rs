@@ -3,8 +3,9 @@
 //! overlay layer (slurp picking a region) live above it, until the shot is taken. grim's capture
 //! waits for the picture, so it saves the moment the screenshot was asked for.
 //!
-//! On a monitor sunlight mode inverts, the picture holds what it spares drawn inverted (for the
-//! gamma table to turn back), so captures get a plain twin of it.
+//! The picture holds what's on screen (what sunlight mode spares drawn inverted for the gamma
+//! table to turn back, HDR highlights past SDR white), so where that's not what a capture should
+//! get, captures get a plain twin of it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use smithay::wayland::shell::wlr_layer::Layer;
 use tracing::warn;
 
 use super::{OutputElements, layer_elements};
+use crate::capture::Picture;
 use crate::state::Rini;
 use crate::wm::output_geometry;
 
@@ -31,8 +33,7 @@ const MAX_FREEZE: Duration = Duration::from_secs(60);
 pub struct Freeze {
     /// Each screen's picture, once taken.
     frames: HashMap<String, TextureBuffer<GlesTexture>>,
-    /// The pictures as they really look, where sunlight mode spares something on an inverted
-    /// screen (what captures get).
+    /// The pictures as captures get them, where they differ (`Look::copy`).
     plain: HashMap<String, TextureBuffer<GlesTexture>>,
     /// Tells this freeze from a later one (for its timeout).
     generation: u64,
@@ -80,13 +81,13 @@ impl Rini {
         let scale = output.current_scale().fractional_scale();
         let mut elements = Vec::new();
         self.cursor_elements(renderer, output, scale, &mut elements);
-        layer_elements(renderer, output, Layer::Overlay, scale, None, &mut elements);
+        layer_elements(renderer, output, Layer::Overlay, scale, None, self.color_target(output), &mut elements);
         elements.push(frozen_picture(&buffer, output)?);
         Some(elements)
     }
 
-    /// The picture as `output` really looks, when it differs from the one shown (sunlight mode
-    /// spares something on it): what captures take instead.
+    /// The picture as captures get it, when it differs from the one shown: what they take
+    /// instead.
     pub(crate) fn frozen_plain_element(&self, output: &Output) -> Option<OutputElements> {
         let buffer = self.freeze.as_ref()?.plain.get(&output.name())?;
         frozen_picture(buffer, output)
@@ -114,10 +115,13 @@ impl Rini {
         let scale = output.current_scale().fractional_scale();
         let below: Vec<&OutputElements> = elements[start..].iter().filter(|e| e.kind() != Kind::Cursor).collect();
         let clear = Color32F::from(self.config.decoration.background.premultiplied());
-        // What sunlight mode spares is drawn inverted for this screen; captures get it plain.
-        let twin = self.sunlight.inverted(output) && below.iter().any(|e| e.spared());
-        let pictures = picture(renderer, size, scale, clear, &below, false).and_then(|shown| {
-            let plain = twin.then(|| picture(renderer, size, scale, clear, &below, true)).transpose()?;
+        // What sunlight mode spares is drawn inverted for this screen, colours that were
+        // converted are for it too; captures get them plain. HDR's highlights need more than 8
+        // bits.
+        let twin = below.iter().any(|e| e.differs_in_copies());
+        let format = if self.color_target(output).headroom > 1.0 { Fourcc::Abgr16161616f } else { Fourcc::Abgr8888 };
+        let pictures = picture(renderer, size, scale, clear, &below, format, false).and_then(|shown| {
+            let plain = twin.then(|| picture(renderer, size, scale, clear, &below, Fourcc::Abgr8888, true)).transpose()?;
             Ok((shown, plain))
         });
         match pictures {
@@ -156,23 +160,26 @@ fn frozen_picture(buffer: &TextureBuffer<GlesTexture>, output: &Output) -> Optio
     )))
 }
 
-/// `elements` drawn into a new texture of `size` (`plain`: what sunlight mode spares as it is).
+/// `elements` drawn into a new texture of `size` (`plain`: as captures get them, `Look::copy`).
+#[allow(clippy::too_many_arguments)]
 fn picture(
     renderer: &mut GlesRenderer,
     size: Size<i32, Physical>,
     scale: f64,
     clear: Color32F,
     elements: &[&OutputElements],
+    format: Fourcc,
     plain: bool,
 ) -> anyhow::Result<GlesTexture> {
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
-    let mut texture: GlesTexture = Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, buffer_size)?;
+    let mut texture: GlesTexture = Offscreen::<GlesTexture>::create_buffer(renderer, format, buffer_size)?;
     {
         let mut target = renderer.bind(&mut texture)?;
         let full = Rectangle::from_size(size);
         let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
         frame.clear(clear, &[full])?;
-        crate::capture::draw_elements(&mut frame, scale, elements, full, &mut HashMap::new(), plain)?;
+        let picture = if plain { Picture::Copy { inverted: false } } else { Picture::Screen };
+        crate::capture::draw_elements(&mut frame, scale, elements, full, &mut HashMap::new(), picture)?;
         frame.finish()?.wait()?;
     }
     Ok(texture)

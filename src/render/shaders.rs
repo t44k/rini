@@ -117,9 +117,75 @@ void main() {
 }
 "#;
 
+
+/// Colour management in the surface shaders: a surface's colours (premultiplied) from what they
+/// mean into the monitor's scene, as `color::to_scene` does. `cm_tf` 0 leaves them as they are.
+const COLOR_MANAGEMENT: &str = r#"
+uniform float cm_tf;
+uniform float cm_power;
+uniform float cm_scale;
+uniform float cm_hlg_gamma;
+uniform mat3 cm_to_target;
+uniform float cm_content_headroom;
+uniform float cm_target_headroom;
+uniform float cm_floor;
+
+vec3 cm_signed_pow(vec3 v, float e) {
+    return sign(v) * pow(max(abs(v), vec3(1e-20)), vec3(e));
+}
+
+// Its numbers as light in its own primaries, 1.0 being its white.
+vec3 cm_decode(vec3 c) {
+    if (cm_tf < 1.5)
+        return cm_signed_pow(c, cm_power) * cm_scale;
+    if (cm_tf < 2.5) {
+        vec3 a = abs(c);
+        vec3 curve = pow((a + 0.055) / 1.055, vec3(2.4));
+        return sign(c) * mix(a / 12.92, curve, step(0.04045, a)) * cm_scale;
+    }
+    if (cm_tf < 3.5) {
+        vec3 e = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 78.84375));
+        vec3 l = pow(max(e - 0.8359375, 0.0) / (18.8515625 - 18.6875 * e), vec3(1.0 / 0.1593017578125));
+        return l * cm_scale;
+    }
+    if (cm_tf < 4.5) {
+        vec3 v = clamp(c, 0.0, 1.0);
+        vec3 high = (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+        vec3 scene = mix(v * v / 3.0, high, step(0.5, v));
+        float y = dot(scene, vec3(0.2627, 0.6780, 0.0593));
+        return scene * pow(max(y, 1e-6), cm_hlg_gamma - 1.0) * cm_scale;
+    }
+    return c * cm_scale;
+}
+
+// Highlights squeezed into what the target shows (`color::roll_off`).
+float cm_roll_off(float v, float content, float target) {
+    float knee = 0.85 * target;
+    if (content <= target || v <= knee)
+        return min(v, target);
+    float room = target - knee;
+    float range = (content - knee) / room;
+    float t = (v - knee) / room;
+    return min(knee + room * t * (1.0 + t / (range * range)) / (1.0 + t), target);
+}
+
+vec4 cm_convert(vec4 color) {
+    if (cm_tf < 0.5)
+        return color;
+    vec3 c = color.a > 0.0 ? color.rgb / color.a : vec3(0.0);
+    vec3 light = cm_to_target * cm_decode(c);
+    float top = max(max(light.r, light.g), light.b);
+    if (top > 0.0)
+        light *= cm_roll_off(top, cm_content_headroom, cm_target_headroom) / top;
+    light = mix(light, max(light, 0.0), cm_floor);
+    return vec4(cm_signed_pow(light, 1.0 / 2.2) * color.a, color.a);
+}
+"#;
+
 /// Window surfaces clipped to rounded corners (each with its own radius). `input_to_geo` maps
 /// texture coordinates to the window geometry, `geo_size` is in logical pixels. `invert` 1:
-/// drawn inverted, for an inverted monitor (sunlight mode) to turn back.
+/// drawn inverted, for an inverted monitor (sunlight mode) to turn back. Colours are converted
+/// first (`COLOR_MANAGEMENT`, put in where `//_COLOR_MANAGEMENT_` is).
 const CLIPPED_SURFACE: &str = r#"
 #version 100
 
@@ -150,6 +216,8 @@ uniform vec4 radii;
 uniform float scale;
 uniform float invert;
 
+//_COLOR_MANAGEMENT_
+
 void main() {
     vec3 coords_geo = input_to_geo * vec3(v_coords, 1.0);
     vec2 c = coords_geo.xy * geo_size - geo_size * 0.5;
@@ -162,6 +230,7 @@ void main() {
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0);
 #endif
+    color = cm_convert(color);
     // Premultiplied: the inverse of a colour at this alpha.
     color.rgb = mix(color.rgb, color.a - color.rgb, invert);
     color = color * alpha * clip;
@@ -174,9 +243,10 @@ void main() {
 }
 "#;
 
-/// A surface drawn inverted (premultiplied), for an inverted monitor (sunlight mode) to turn
-/// back: a video keeps its colours.
-const INVERTED_SURFACE: &str = r#"
+/// A surface drawn other than as it is (`render::recolored`): its colours converted
+/// (`COLOR_MANAGEMENT`), then inverted (`invert` 1, premultiplied) for an inverted monitor
+/// (sunlight mode) to turn back, so a video keeps its colours.
+const RECOLORED_SURFACE: &str = r#"
 #version 100
 
 //_DEFINES_
@@ -199,12 +269,17 @@ varying vec2 v_coords;
 uniform float tint;
 #endif
 
+uniform float invert;
+
+//_COLOR_MANAGEMENT_
+
 void main() {
     vec4 color = texture2D(tex, v_coords);
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0);
 #endif
-    color.rgb = color.a - color.rgb;
+    color = cm_convert(color);
+    color.rgb = mix(color.rgb, color.a - color.rgb, invert);
     color = color * alpha;
 
 #if defined(DEBUG_FLAGS)
@@ -338,7 +413,7 @@ pub struct Shaders {
     pub thumbnail: GlesPixelProgram,
     pub border: GlesPixelProgram,
     pub clipped_surface: GlesTexProgram,
-    pub inverted_surface: GlesTexProgram,
+    pub recolored_surface: GlesTexProgram,
     pub blur_show: GlesPixelProgram,
     pub blur_behind: GlesPixelProgram,
     pub hdr_output: GlesTexProgram,
@@ -372,17 +447,29 @@ impl Shaders {
             BORDER,
             &[UniformName::new("color", UniformType::_4f), f("radius"), f("thickness"), f("scale")],
         )?;
-        let clipped_surface = renderer.compile_custom_texture_shader(
-            CLIPPED_SURFACE,
-            &[
-                UniformName::new("input_to_geo", UniformType::Matrix3x3),
-                UniformName::new("geo_size", UniformType::_2f),
-                UniformName::new("radii", UniformType::_4f),
-                f("scale"),
-                f("invert"),
-            ],
-        )?;
-        let inverted_surface = renderer.compile_custom_texture_shader(INVERTED_SURFACE, &[])?;
+        let color_management = [
+            f("invert"),
+            f("cm_tf"),
+            f("cm_power"),
+            f("cm_scale"),
+            f("cm_hlg_gamma"),
+            UniformName::new("cm_to_target", UniformType::Matrix3x3),
+            f("cm_content_headroom"),
+            f("cm_target_headroom"),
+            f("cm_floor"),
+        ];
+        let with_cm = |src: &str| src.replace("//_COLOR_MANAGEMENT_", COLOR_MANAGEMENT);
+        let clipped_uniforms: Vec<UniformName<'_>> = [
+            UniformName::new("input_to_geo", UniformType::Matrix3x3),
+            UniformName::new("geo_size", UniformType::_2f),
+            UniformName::new("radii", UniformType::_4f),
+            f("scale"),
+        ]
+        .into_iter()
+        .chain(color_management.iter().cloned())
+        .collect();
+        let clipped_surface = renderer.compile_custom_texture_shader(with_cm(CLIPPED_SURFACE), &clipped_uniforms)?;
+        let recolored_surface = renderer.compile_custom_texture_shader(with_cm(RECOLORED_SURFACE), &color_management)?;
         let blur_show = renderer.compile_custom_pixel_shader(BLUR_SHOW, &[UniformName::new("src_tex", UniformType::_1i)])?;
         let blur_behind = renderer.compile_custom_pixel_shader(
             BLUR_BEHIND,
@@ -404,7 +491,7 @@ impl Shaders {
                 UniformName::new("ramp_top", UniformType::_3f),
             ],
         )?;
-        Ok(Shaders { thumbnail, border, clipped_surface, inverted_surface, blur_show, blur_behind, hdr_output })
+        Ok(Shaders { thumbnail, border, clipped_surface, recolored_surface, blur_show, blur_behind, hdr_output })
     }
 
     /// The programs for this renderer's GL context, compiled on first use.

@@ -57,6 +57,15 @@ impl Backend {
         }
     }
 
+    /// An output's HDR without reading its brightness: for every pass of the event loop.
+    pub fn hdr_summary(&self, output: &Output) -> Option<hdr::HdrSummary> {
+        match self {
+            Backend::Udev(udev) => udev.hdr_summary(output),
+            Backend::Headless(headless) => headless.hdr_summary(output),
+            Backend::Winit(_) => None,
+        }
+    }
+
     /// Whether an output is in HDR now.
     pub fn hdr_enabled(&self, output: &Output) -> bool {
         self.hdr_info(output).is_some_and(|i| i.enabled)

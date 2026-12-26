@@ -10,6 +10,7 @@ use crate::config::edit::{ConfigEdit, EditValue};
 use crate::config::{Action, NIGHT_MAX_K, NIGHT_MIN_K, NightSchedule, format_clock};
 use crate::rinimenu::plugin::{Cx, Effect, MonitorCx, Plugin, PluginInfo, SunlightCx, ToolSpec, ToolView, WidgetInput, WidgetSpec, WidgetView};
 use crate::night::{OutputNight, Plan, Source, SunDay};
+use crate::backend::hdr::{HdrSetting, HdrSummary, HdrSupport};
 use crate::sunlight::OutputSunlight;
 use crate::ui::node::{Align, Node, Num, TextStyle, UiEvent, Variant};
 
@@ -192,6 +193,8 @@ fn monitor_card(cx: &Cx<'_>, m: &MonitorCx) -> Node {
         enabled: m.sunlight != Some(OutputSunlight::NoGamma),
     });
 
+    hdr_rows(cx, m, &mut rows);
+
     if !cx.monitors.touchscreens.is_empty() {
         let has_touch = !m.touchscreens.is_empty();
         rows.push(Node::Toggle {
@@ -224,6 +227,49 @@ fn monitor_card(cx: &Cx<'_>, m: &MonitorCx) -> Node {
         }
     }
     Node::card(Node::Column { gap: Some(Num(8.0)), align: Align::Default, children: rows })
+}
+
+/// The HDR choices, as `[[output]] hdr` has them.
+const HDR_CHOICES: [(HdrSetting, &str); 3] = [(HdrSetting::Off, "Off"), (HdrSetting::OnDemand, "On demand"), (HdrSetting::On, "On")];
+
+/// A monitor's HDR choice and what it does now (nothing for a monitor that can't show HDR).
+fn hdr_rows(cx: &Cx<'_>, m: &MonitorCx, rows: &mut Vec<Node>) {
+    let Some(hdr) = m.hdr else { return };
+    match hdr.support {
+        HdrSupport::Supported => {}
+        HdrSupport::Monitor => return,
+        HdrSupport::Driver => {
+            rows.push(label("It can show HDR, but its driver can't send it.", TextStyle::Small));
+            return;
+        }
+    }
+    let setting = cx.config.output_config(&m.name, &m.description).and_then(|c| c.hdr).unwrap_or_default();
+    rows.push(Node::row(vec![label("HDR", TextStyle::Body), Node::spacer()]));
+    rows.push(Node::Segmented {
+        id: format!("hdr:{}", m.name),
+        options: HDR_CHOICES.iter().map(|(_, l)| l.to_string()).collect(),
+        selected: HDR_CHOICES.iter().position(|(s, _)| *s == setting),
+    });
+    let inverted = cx.monitors.sunlight.active && cx.config.output_sunlight(&m.name, &m.description);
+    rows.push(label(describe_hdr(&hdr, setting, inverted), TextStyle::Small));
+}
+
+/// What a monitor's HDR does now, in a line.
+fn describe_hdr(hdr: &HdrSummary, setting: HdrSetting, inverted: bool) -> String {
+    let now = if hdr.failed {
+        "Switching to HDR failed; choose again to retry.".to_string()
+    } else if inverted && hdr.effective != HdrSetting::Off {
+        "Off while sunlight mode inverts its colours.".to_string()
+    } else {
+        match (hdr.effective, hdr.enabled) {
+            (HdrSetting::Off, _) => "SDR: what apps send in HDR is fitted into it.".into(),
+            (HdrSetting::On, true) => "In HDR; the desktop looks as it does without.".into(),
+            (HdrSetting::On, false) => "Switching to HDR.".into(),
+            (HdrSetting::OnDemand, true) => "In HDR for the fullscreen window.".into(),
+            (HdrSetting::OnDemand, false) => "Switches to HDR while a fullscreen window shows HDR (a video, a game).".into(),
+        }
+    };
+    if hdr.effective != setting { format!("{now} Switched by hand.") } else { now }
 }
 
 impl Plugin for Monitors {
@@ -395,6 +441,12 @@ impl Plugin for Monitors {
                     out.push(Effect::Action(Action::Sunlight(SunlightCmd::Auto)));
                 }
             }
+            UiEvent::Select { id, index } if id.starts_with("hdr:") => {
+                let (Some(m), Some((setting, _))) = (id.strip_prefix("hdr:").and_then(monitor), HDR_CHOICES.get(index)) else { return };
+                let matcher = output_matcher(cx, m);
+                let value = EditValue::Str(setting.name().into());
+                out.push(Effect::EditConfig(vec![ConfigEdit::set_in(&["output"], ("match", &matcher), "hdr", value)]));
+            }
             UiEvent::Select { id, index } if id == "schedule" => {
                 if let Some((schedule, _)) = SCHEDULES.get(index) {
                     out.push(set("schedule", EditValue::Str(schedule.as_str().into())));
@@ -480,6 +532,7 @@ impl crate::state::Rini {
                     touch: self.config.output_touch(&name, &description),
                     touchscreens: touchscreens.iter().filter(|(_, on)| on.as_deref() == Some(name.as_str())).map(|(d, _)| d.clone()).collect(),
                     builtin: crate::power::lid::is_panel(&name, lid_output.as_deref()),
+                    hdr: os.hdr,
                     name,
                     description,
                 }
@@ -579,6 +632,63 @@ mod tests {
         assert!(matches!(&out[..], [Effect::Action(Action::Sunlight(SunlightCmd::Set(Some(true))))]));
         assert!(plugin.page(&cx).is_some());
         assert!(plugin.widget("sunlight", &cx).is_some());
+    }
+
+    #[test]
+    fn the_hdr_choice_writes_the_config() {
+        use crate::backend::hdr::{HdrSetting, HdrSummary, HdrSupport};
+        let config = crate::config::Config::parse("[[output]]\nmatch = \"desc:Acme HDR 7\"\nhdr = \"on-demand\"\n", None).unwrap();
+        let summary = |support| HdrSummary {
+            support,
+            failed: false,
+            effective: HdrSetting::OnDemand,
+            available: support == HdrSupport::Supported,
+            enabled: false,
+            display: None,
+        };
+        let monitors = crate::rinimenu::plugin::MonitorsCx {
+            monitors: vec![
+                MonitorCx { name: "DP-1".into(), description: "Acme HDR 7".into(), hdr: Some(summary(HdrSupport::Supported)), ..Default::default() },
+                MonitorCx { name: "DP-2".into(), description: "Acme SDR 1".into(), hdr: Some(summary(HdrSupport::Monitor)), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let cx = Cx {
+            now: chrono::Local::now(),
+            config: &config,
+            sysinfo: &Default::default(),
+            procs: &Default::default(),
+            levels: &Default::default(),
+            services: &Default::default(),
+            keep_awake: Default::default(),
+            awake_hold: None,
+            output: None,
+            widgets: &[],
+            tools: &[],
+            notification_images: &std::collections::HashMap::new(),
+            clipboard: &Default::default(),
+            monitors: &monitors,
+            night: &Default::default(),
+            plugins: &[],
+            kb_layout: &(0, Vec::new()),
+            input_devices: &[],
+        };
+        // The HDR monitor shows its choice as set; the SDR one has none.
+        let card = |m: &MonitorCx| serde_json::to_string(&monitor_card(&cx, m)).unwrap();
+        let hdr = card(&monitors.monitors[0]);
+        assert!(hdr.contains("hdr:DP-1") && hdr.contains("On demand") && hdr.contains("while a fullscreen window shows HDR"), "{hdr}");
+        assert!(!card(&monitors.monitors[1]).contains("hdr:"));
+        let mut plugin = Monitors::new();
+        let mut out = Vec::new();
+        plugin.event(UiEvent::Select { id: "hdr:DP-1".into(), index: 2 }, &cx, &mut out);
+        assert!(matches!(&out[..], [Effect::EditConfig(e)]
+            if *e == vec![ConfigEdit::set_in(&["output"], ("match", "desc:Acme HDR 7"), "hdr", EditValue::Str("on".into()))]));
+        // What's in force, said as it is.
+        let on = HdrSummary { effective: HdrSetting::On, enabled: true, ..summary(HdrSupport::Supported) };
+        assert_eq!(describe_hdr(&on, HdrSetting::OnDemand, false), "In HDR; the desktop looks as it does without. Switched by hand.");
+        assert_eq!(describe_hdr(&on, HdrSetting::On, true), "Off while sunlight mode inverts its colours.");
+        let failed = HdrSummary { failed: true, ..on };
+        assert!(describe_hdr(&failed, HdrSetting::On, false).starts_with("Switching to HDR failed"));
     }
 
     #[test]

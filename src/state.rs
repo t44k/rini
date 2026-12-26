@@ -155,6 +155,7 @@ pub struct Rini {
     pub foreign_toplevel_state: ForeignToplevelState,
     pub gamma_state: GammaControlState,
     pub background_blur: BackgroundBlurState,
+    pub color_management: crate::protocols::color_management::ColorManagementState,
     pub output_management_state: OutputManagementState,
 
     pub seat: Seat<State>,
@@ -348,6 +349,7 @@ impl State {
             self.rini.arrange_workspace(ws);
         }
         self.output_management_poll();
+        self.color_management_poll();
         self.apply_pending_focus();
         self.apply_pending_warp();
         // Input queued during this dispatch goes out now, not after the render.
@@ -612,6 +614,7 @@ impl Rini {
             foreign_toplevel_state,
             gamma_state,
             background_blur,
+            color_management: Default::default(),
             output_management_state,
             seat,
             popups: PopupManager::default(),

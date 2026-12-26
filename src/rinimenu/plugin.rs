@@ -192,6 +192,8 @@ pub struct MonitorCx {
     pub touchscreens: Vec<String>,
     /// The built-in panel.
     pub builtin: bool,
+    /// Its HDR (`None`: nothing to say, as nested).
+    pub hdr: Option<crate::backend::hdr::HdrSummary>,
 }
 
 /// The monitors and the touchscreens.

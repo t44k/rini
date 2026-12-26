@@ -246,6 +246,10 @@ impl UdevBackend {
         self.surface(output).map(|s| s.hdr.info())
     }
 
+    pub fn hdr_summary(&self, output: &Output) -> Option<hdr::HdrSummary> {
+        self.surface(output).map(|s| s.hdr.summary())
+    }
+
     pub fn hdr_mut(&mut self, output: &Output) -> Option<&mut OutputHdr> {
         self.gpu.as_mut()?.surfaces.values_mut().find(|s| s.output == *output).map(|s| &mut s.hdr)
     }
@@ -408,9 +412,13 @@ impl UdevBackend {
             lb.redraw_after(output, after);
         }
 
+        let hdr_color = if surface.hdr.policy.enabled { surface.hdr.color() } else { None };
+        if let Some(os) = lb.output_state_mut(output) {
+            os.color = surface.hdr.target(hdr_color.as_ref());
+        }
         let elements = lb.output_elements(&mut gpu.renderer, output);
         let clear = lb.config.decoration.background.premultiplied();
-        let shown = if surface.hdr.policy.enabled && let Some(color) = surface.hdr.color() {
+        let shown = if let Some(color) = hdr_color {
             // The scene goes through the last pass whole: no planes but the primary one.
             let ramp = surface.gamma_base.as_deref();
             match surface.hdr.scene.draw(&mut gpu.renderer, output, &elements, clear, color, ramp) {

@@ -264,6 +264,11 @@ pub struct OutputState {
     pub submitted_locked: bool,
     /// A locked frame reached the screen since we started waiting for one (before sleep).
     pub lock_presented: bool,
+    /// What surfaces that said what their colours mean are converted to (set by the backend
+    /// before each frame).
+    pub color: crate::color::ColorTarget,
+    /// Its HDR as last seen (`None`: the backend has none), for the Monitors page.
+    pub hdr: Option<crate::backend::hdr::HdrSummary>,
 }
 
 /// Geometry of an output in the global logical space.

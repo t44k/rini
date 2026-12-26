@@ -129,10 +129,17 @@ impl crate::state::Rini {
     }
 
     /// Whether on-demand HDR is wanted on `output`: a fullscreen window on it shows an HDR
-    /// picture (no client can say so yet).
+    /// picture (it said so through colour management).
     pub fn hdr_wanted(&self, output: &smithay::output::Output) -> bool {
-        let _ = output;
-        false
+        if self.is_locked() || self.overlay_shown_on(output) > 0.0 || !crate::protocols::color_management::any_described() {
+            return false;
+        }
+        let Some(os) = self.output_state(output) else { return false };
+        let top = os.special.unwrap_or(os.workspace);
+        let Some(id) = self.workspace(top).and_then(|w| w.set().fullscreen) else { return false };
+        self.window(id)
+            .and_then(|w| w.window.wl_surface())
+            .is_some_and(|root| crate::protocols::color_management::shows_hdr(&root))
     }
 
     /// Offers explicit sync (linux-drm-syncobj) through `device`, when its driver can turn sync

@@ -9,6 +9,7 @@ pub mod freeze;
 pub mod hdr;
 mod overlay;
 mod rail;
+pub mod recolored;
 pub mod shaders;
 pub mod spared;
 pub mod thumbnail;
@@ -30,6 +31,7 @@ use smithay::desktop::layer_map_for_output;
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
 use smithay::output::Output;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::render_elements;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor::with_states;
@@ -39,14 +41,17 @@ use smithay::wayland::shell::wlr_layer::Layer;
 use self::anim::{VisualFrame, frame_of};
 use self::clipped::ClippedSurfaceElement;
 use self::shaders::Shaders;
-use self::spared::{SparedSurfaceElement, Sparing};
+use self::recolored::{Look, RecoloredSurfaceElement};
+use self::spared::Sparing;
 use self::thumbnail::{Due, Fill, PlaneParams, ThumbnailElement};
 use crate::layout::set::SetId;
 use crate::layout::stage::thumbnail_box;
 use crate::layout::tilt::Tilt;
 use crate::layout::tiling::{Rect, TileId};
 use crate::layout::{Placement, SlotView, TitlebarView, Visual};
+use crate::color::{ColorTarget, ContentColor};
 use crate::config::Color;
+use crate::protocols::color_management;
 use crate::state::Rini;
 use crate::ui::{UiBuffer, UiElement};
 use crate::wm::{WindowId, WorkspaceId, output_geometry};
@@ -60,8 +65,9 @@ render_elements! {
     Shader = PixelShaderElement,
     Thumbnail = ThumbnailElement,
     Clipped = ClippedSurfaceElement,
-    /// A surface sunlight mode spares, drawn inverted for the gamma table to turn back.
-    Spared = spared::SparedSurfaceElement,
+    /// A surface drawn other than as it is: its colours converted, or inverted for the gamma
+    /// table to turn back (sunlight mode spares it).
+    Recolored = recolored::RecoloredSurfaceElement,
     Ui = UiElement,
     Blur = blur::BlurElement,
     Backdrop = backdrop::BackdropElement,
@@ -70,11 +76,11 @@ render_elements! {
 }
 
 impl OutputElements {
-    /// A surface sunlight mode spares, drawn inverted for an inverted monitor.
-    pub fn spared(&self) -> bool {
+    /// A surface drawn differently in a picture of its own (`Look::copy`) than on screen.
+    pub fn differs_in_copies(&self) -> bool {
         match self {
-            OutputElements::Spared(_) => true,
-            OutputElements::Clipped(e) => e.inverts(),
+            OutputElements::Recolored(e) => e.differs_in_copies(),
+            OutputElements::Clipped(e) => e.differs_in_copies(),
             _ => false,
         }
     }
@@ -247,6 +253,7 @@ impl Rini {
     fn live_output_elements(&mut self, renderer: &mut GlesRenderer, output: &Output) -> Vec<OutputElements> {
         self.renderables.below_overlay = usize::MAX;
         let scale = output.current_scale().fractional_scale();
+        let target = self.color_target(output);
         let output_geo = output_geometry(output).to_f64();
         let shaders = Shaders::get(renderer);
         let mut elements = Vec::new();
@@ -286,7 +293,7 @@ impl Rini {
         }
 
         // The overlay layer (slurp picking a region) goes over the launcher and the hub too.
-        layer_elements(renderer, output, Layer::Overlay, scale, blurring.as_ref(), &mut elements);
+        layer_elements(renderer, output, Layer::Overlay, scale, blurring.as_ref(), target, &mut elements);
         self.renderables.below_overlay = elements.len();
 
         // Alt+Tab's or Super+Tab's overlay, over everything else blurred (and dimmed).
@@ -338,6 +345,7 @@ impl Rini {
         blurring: Option<&backdrop::Blurring>,
         elements: &mut Vec<OutputElements>,
     ) {
+        let target = self.color_target(output);
         let output_geo = output_geometry(output).to_f64();
         if let Some(launcher) = self.launcher_element(renderer, output, scale) {
             elements.push(OutputElements::Ui(launcher));
@@ -386,7 +394,7 @@ impl Rini {
             return;
         }
 
-        layer_elements(renderer, output, Layer::Top, scale, blurring, elements);
+        layer_elements(renderer, output, Layer::Top, scale, blurring, target, elements);
 
         // The menubar stays above special workspaces: those keep clear of the strip column.
         if self.menu_visible(output) {
@@ -448,8 +456,8 @@ impl Rini {
                 self.workspace_elements(renderer, shaders, regular, output, Point::default(), scale, &mut behind);
             }
         }
-        layer_elements(renderer, output, Layer::Bottom, scale, blurring, &mut behind);
-        layer_elements(renderer, output, Layer::Background, scale, blurring, &mut behind);
+        layer_elements(renderer, output, Layer::Bottom, scale, blurring, target, &mut behind);
+        layer_elements(renderer, output, Layer::Background, scale, blurring, target, &mut behind);
         let size = output_geo.size.to_physical_precise_round(scale);
         if let Some(wallpaper) = self.wallpaper_element(renderer, output, size) {
             behind.push(OutputElements::Ui(wallpaper));
@@ -1279,11 +1287,11 @@ impl Rini {
         let overflows = shown_size != geo_size && !mapped.floating;
         let shown_size = if overflows { shown_size } else { geo_size };
         let clip = open >= 1.0 && !fullscreen && (rounded || overflows);
-        // On a monitor sunlight mode inverts, what it spares is drawn inverted (for the gamma
-        // table to turn back).
-        let sparing = match shaders {
-            Some(_) => self.sparing(id, output),
-            None => Sparing::None,
+        // Surfaces that said what their colours mean are converted; on a monitor sunlight mode
+        // inverts, what it spares is drawn inverted (for the gamma table to turn back).
+        let mut recolor = match shaders {
+            Some(_) => self.recolor(id, output),
+            None => Recolor::default(),
         };
         let mapped = self.window(id).unwrap();
         if clip && let Some(shaders) = shaders && let Some(surface) = mapped.window.wl_surface() {
@@ -1293,7 +1301,7 @@ impl Rini {
                 out.extend(
                     render_elements_from_surface_tree(renderer, popup.wl_surface(), loc + offset, scale, alpha, Kind::Unspecified)
                         .into_iter()
-                        .map(|e| spare_or_not(e, &sparing, shaders)),
+                        .map(|e| recolor_or_not(e, &recolor, shaders)),
                 );
             }
             let geometry: Rectangle<i32, Physical> =
@@ -1302,28 +1310,27 @@ impl Rini {
                 render_elements_from_surface_tree(renderer, &surface, loc, scale, alpha, Kind::Unspecified);
             for element in surfaces {
                 if ClippedSurfaceElement::needs_clipping(&element, geometry, radii, scale) {
-                    let invert = sparing.spares(&element);
+                    let look = recolor.look(&element);
                     out.push(OutputElements::Clipped(ClippedSurfaceElement::new(
                         element,
                         shaders.clipped_surface.clone(),
                         geometry,
                         radii,
                         scale,
-                        invert,
+                        look,
                     )));
                 } else {
-                    out.push(spare_or_not(element, &sparing, shaders));
+                    out.push(recolor_or_not(element, &recolor, shaders));
                 }
             }
         } else {
             let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                 mapped.window.render_elements(renderer, loc, Scale::from(scale), alpha);
             // A fullscreen video is spared whole: the bars around it stay black.
-            let sparing = match sparing {
-                Sparing::Video(_) if fullscreen && surfaces.iter().any(spared::shows_video_frames) => Sparing::All,
-                sparing => sparing,
-            };
-            self.push_window_surfaces(surfaces, open, rect, output_loc, scale, (&sparing, shaders), out);
+            if matches!(recolor.sparing, Sparing::Video(_)) && fullscreen && surfaces.iter().any(spared::shows_video_frames) {
+                recolor.sparing = Sparing::All;
+            }
+            self.push_window_surfaces(surfaces, open, rect, output_loc, scale, (&recolor, shaders), out);
         }
         let mapped = self.window(id).unwrap();
         let border = mapped.border && !fullscreen && !solo && self.config.decoration.border_width > 0.0;
@@ -1384,7 +1391,7 @@ impl Rini {
         rect: Rectangle<f64, Logical>,
         output_loc: Point<f64, Logical>,
         scale: f64,
-        (sparing, shaders): (&Sparing, Option<&Shaders>),
+        (recolor, shaders): (&Recolor, Option<&Shaders>),
         out: &mut Vec<OutputElements>,
     ) {
         if open < 1.0 {
@@ -1392,19 +1399,32 @@ impl Rini {
                 (rect.loc - output_loc + rect.size.downscale(2.0).to_point()).to_physical_precise_round(scale);
             let s = 0.9 + 0.1 * open;
             out.extend(surfaces.into_iter().map(|e| match shaders {
-                Some(shaders) if sparing.spares(&e) => {
-                    let solid = spared::solid_color(&e);
+                Some(shaders) if !recolor.look(&e).is_plain() => {
+                    let solid = recolored::solid_color(&e);
+                    let look = recolor.look(&e);
                     let rescaled = RescaleRenderElement::from_element(e, center, s);
-                    OutputElements::Spared(SparedSurfaceElement::rescaled(rescaled, solid, shaders.inverted_surface.clone()))
+                    OutputElements::Recolored(RecoloredSurfaceElement::rescaled(rescaled, solid, look, shaders.recolored_surface.clone()))
                 }
                 _ => OutputElements::Rescaled(RescaleRenderElement::from_element(e, center, s)),
             }));
         } else {
             out.extend(surfaces.into_iter().map(|e| match shaders {
-                Some(shaders) => spare_or_not(e, sparing, shaders),
+                Some(shaders) => recolor_or_not(e, recolor, shaders),
                 None => OutputElements::Surface(e),
             }));
         }
+    }
+
+    /// How a window's surfaces are drawn on `output`: converted where they said what their
+    /// colours mean, inverted where sunlight mode spares them.
+    fn recolor(&self, id: WindowId, output: &Output) -> Recolor {
+        let colors = self.window(id).and_then(|m| m.window.wl_surface()).map(|root| window_colors(&root)).unwrap_or_default();
+        Recolor { sparing: self.sparing(id, output), colors, target: self.color_target(output) }
+    }
+
+    /// What surfaces on `output` are converted to this frame.
+    pub fn color_target(&self, output: &Output) -> ColorTarget {
+        self.output_state(output).map_or(ColorTarget::SDR, |os| os.color)
     }
 
     /// Which of a window's surfaces sunlight mode spares on `output`: none unless it's inverted;
@@ -1667,16 +1687,65 @@ fn slot_blur_shape(
     (area, cut)
 }
 
-/// `rect` relative to `stage`, both axes scaled to 0..1 (where it goes in a preview).
-/// A window's surface as it is, or drawn inverted when sunlight mode spares it.
-fn spare_or_not(element: WaylandSurfaceRenderElement<GlesRenderer>, sparing: &Sparing, shaders: &Shaders) -> OutputElements {
-    if sparing.spares(&element) {
-        OutputElements::Spared(SparedSurfaceElement::new(element, shaders.inverted_surface.clone()))
-    } else {
-        OutputElements::Surface(element)
+/// How a window's surfaces are drawn on an output (`Rini::recolor`).
+#[derive(Debug, Default)]
+pub struct Recolor {
+    pub sparing: Sparing,
+    /// Its surfaces that said what their colours mean, other than plain SDR.
+    pub colors: Vec<(Id, ContentColor)>,
+    pub target: ColorTarget,
+}
+
+impl Recolor {
+    pub fn look(&self, element: &WaylandSurfaceRenderElement<GlesRenderer>) -> Look {
+        let color = self.colors.iter().find(|(id, _)| id == smithay::backend::renderer::element::Element::id(element)).map(|(_, c)| (*c, self.target));
+        Look { invert: self.sparing.spares(element), color }
     }
 }
 
+/// The surfaces of a window (and its popups) that said what their colours mean, other than plain
+/// SDR.
+pub fn window_colors(root: &WlSurface) -> Vec<(Id, ContentColor)> {
+    let mut colors = Vec::new();
+    if !color_management::any_described() {
+        return colors;
+    }
+    color_management::tree_colors(root, &mut colors);
+    for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(root) {
+        color_management::tree_colors(popup.wl_surface(), &mut colors);
+    }
+    colors
+}
+
+/// `root`'s surfaces (`elements`), those that said what their colours mean converted to
+/// `target`.
+pub(crate) fn recolored_surfaces(
+    renderer: &mut GlesRenderer,
+    root: &WlSurface,
+    elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
+    target: ColorTarget,
+) -> Vec<OutputElements> {
+    let colors = window_colors(root);
+    match Shaders::get(renderer).filter(|_| !colors.is_empty()) {
+        Some(shaders) => {
+            let recolor = Recolor { sparing: Sparing::None, colors, target };
+            elements.into_iter().map(|e| recolor_or_not(e, &recolor, &shaders)).collect()
+        }
+        None => elements.into_iter().map(OutputElements::Surface).collect(),
+    }
+}
+
+/// A surface as it is, or drawn as `recolor` says.
+fn recolor_or_not(element: WaylandSurfaceRenderElement<GlesRenderer>, recolor: &Recolor, shaders: &Shaders) -> OutputElements {
+    let look = recolor.look(&element);
+    if look.is_plain() {
+        OutputElements::Surface(element)
+    } else {
+        OutputElements::Recolored(RecoloredSurfaceElement::new(element, look, shaders.recolored_surface.clone()))
+    }
+}
+
+/// `rect` relative to `stage`, both axes scaled to 0..1 (where it goes in a preview).
 fn normalized(rect: Rect, stage: Rect) -> Rect {
     Rectangle::new(
         ((rect.loc.x - stage.loc.x) / stage.size.w.max(1.0), (rect.loc.y - stage.loc.y) / stage.size.h.max(1.0)).into(),
@@ -1728,12 +1797,14 @@ fn plane_signature(fill: &Fill<'_>, params: &PlaneParams, output_loc: Point<f64,
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn layer_elements(
     renderer: &mut GlesRenderer,
     output: &Output,
     layer: Layer,
     scale: f64,
     blurring: Option<&backdrop::Blurring>,
+    target: ColorTarget,
     out: &mut Vec<OutputElements>,
 ) {
     let map = layer_map_for_output(output);
@@ -1742,7 +1813,7 @@ pub(super) fn layer_elements(
         let loc = geo.loc.to_physical_precise_round(scale);
         let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
             surface.render_elements(renderer, loc, Scale::from(scale), 1.0);
-        out.extend(elements.into_iter().map(OutputElements::Surface));
+        out.extend(recolored_surfaces(renderer, surface.wl_surface(), elements, target));
         // Bars and panels can ask for what's behind them blurred, like windows.
         if let Some(blurring) = blurring {
             let placed = backdrop::Placed {

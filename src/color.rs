@@ -51,11 +51,25 @@ pub struct Primaries {
 }
 
 const D65: [f64; 2] = [0.3127, 0.3290];
+const ILLUMINANT_C: [f64; 2] = [0.310, 0.316];
 
 impl Primaries {
     pub const SRGB: Primaries = Primaries { r: [0.64, 0.33], g: [0.30, 0.60], b: [0.15, 0.06], w: D65 };
     pub const BT2020: Primaries = Primaries { r: [0.708, 0.292], g: [0.170, 0.797], b: [0.131, 0.046], w: D65 };
     pub const DISPLAY_P3: Primaries = Primaries { r: [0.680, 0.320], g: [0.265, 0.690], b: [0.150, 0.060], w: D65 };
+    /// The rest of H.273's, as wp_color_management names them.
+    pub const DCI_P3: Primaries = Primaries { w: [0.314, 0.351], ..Primaries::DISPLAY_P3 };
+    pub const PAL_M: Primaries = Primaries { r: [0.67, 0.33], g: [0.21, 0.71], b: [0.14, 0.08], w: ILLUMINANT_C };
+    pub const PAL: Primaries = Primaries { r: [0.64, 0.33], g: [0.29, 0.60], b: [0.15, 0.06], w: D65 };
+    pub const NTSC: Primaries = Primaries { r: [0.630, 0.340], g: [0.310, 0.595], b: [0.155, 0.070], w: D65 };
+    pub const GENERIC_FILM: Primaries = Primaries { r: [0.681, 0.319], g: [0.243, 0.692], b: [0.145, 0.049], w: ILLUMINANT_C };
+    pub const ADOBE_RGB: Primaries = Primaries { r: [0.64, 0.33], g: [0.21, 0.71], b: [0.15, 0.06], w: D65 };
+
+    /// The same as `other` but for rounding (a client's coordinates come in millionths).
+    pub fn near(&self, other: &Primaries) -> bool {
+        let (a, b) = ([self.r, self.g, self.b, self.w], [other.r, other.g, other.b, other.w]);
+        a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3)
+    }
 
     /// Whether these can be used: every y above 0 and the three not on one line (a monitor's
     /// EDID, or a client, may say anything).
@@ -162,6 +176,39 @@ impl ContentColor {
         self.peak > self.reference * 1.01
     }
 
+    /// What SDR apps send anyway (sRGB's primaries, a display's gamma, nothing past white): drawn
+    /// as it is, as a surface that says nothing is, so the desktop looks the same with colour
+    /// management as without.
+    pub fn is_native(&self) -> bool {
+        let gamma = match self.transfer {
+            Transfer::Srgb => true,
+            Transfer::Power(g) => (2.1..=2.5).contains(&g),
+            _ => false,
+        };
+        gamma && self.primaries.near(&Primaries::SRGB) && !self.is_hdr()
+    }
+
+    /// `to_scene` as the surface shaders take it.
+    pub fn shader(&self, target: ColorTarget) -> ShaderColor {
+        let (transfer, power) = match self.transfer {
+            Transfer::Power(g) => (1.0, g),
+            Transfer::Srgb => (2.0, 1.0),
+            Transfer::Pq => (3.0, 1.0),
+            Transfer::Hlg => (4.0, 1.0),
+            Transfer::Linear => (5.0, 1.0),
+        };
+        ShaderColor {
+            transfer,
+            power: power as f32,
+            scale: self.scale() as f32,
+            hlg_gamma: hlg_gamma(self.max) as f32,
+            to_target: to_gl(convert(self.primaries, target.primaries)),
+            content_headroom: self.headroom() as f32,
+            target_headroom: target.headroom as f32,
+            floor: if target.headroom > 1.0 { 0.0 } else { 1.0 },
+        }
+    }
+
     /// What 1.0 in light is worth, against its white.
     pub fn scale(&self) -> f64 {
         let max = if self.transfer == Transfer::Pq { PQ_PEAK } else { self.max };
@@ -190,6 +237,43 @@ impl ContentColor {
             Transfer::Linear => rgb.map(|v| v * scale),
         }
     }
+}
+
+/// What a surface's colours are converted to: an output's scene, in its primaries and gamma 2.2,
+/// with 1.0 for SDR white and room for `headroom` (in light) above it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorTarget {
+    pub primaries: Primaries,
+    pub headroom: f64,
+}
+
+impl Default for ColorTarget {
+    fn default() -> Self {
+        ColorTarget::SDR
+    }
+}
+
+impl ColorTarget {
+    /// A monitor that says nothing about its colours: sRGB, as SDR apps take them to be.
+    pub const SDR: ColorTarget = ColorTarget { primaries: Primaries::SRGB, headroom: 1.0 };
+
+}
+
+/// `to_scene` for the GPU: what the surface shaders' uniforms are made of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShaderColor {
+    /// 1 a power, 2 sRGB's curve, 3 PQ, 4 HLG, 5 linear.
+    pub transfer: f32,
+    pub power: f32,
+    /// What 1.0 of its light is worth against its white (`ContentColor::scale`).
+    pub scale: f32,
+    pub hlg_gamma: f32,
+    /// Its primaries to the target's, column-major.
+    pub to_target: [f32; 9],
+    pub content_headroom: f32,
+    pub target_headroom: f32,
+    /// 1: nothing below 0 (an SDR target can't hold colours outside its primaries).
+    pub floor: f32,
 }
 
 /// Squeezes highlights into what the target can show: `v` as it is up to the knee, then bent so
@@ -291,7 +375,7 @@ mod tests {
     }
 
     /// The laptop's panel, from its EDID.
-    const PANEL: Primaries = Primaries { r: [0.6806, 0.3183], g: [0.2197, 0.7246], b: [0.1425, 0.0390], w: [0.3134, 0.3291] };
+    const PANEL: Primaries = Primaries { r: [0.6807, 0.3184], g: [0.2197, 0.7246], b: [0.1426, 0.0391], w: [0.3135, 0.3291] };
 
     #[test]
     fn pq_as_published() {

@@ -96,6 +96,10 @@ dwt = true                        # ignored while typing (palm rejection)
 # touch = false                   # ignore touch on it
 # vrr = "on-demand"               # variable refresh: false, true, or "on-demand" (while a
 #                                 # fullscreen window, or a game or video in focus, shows)
+# hdr = "on-demand"               # HDR on a monitor that can show it: false (default), true, or
+#                                 # "on-demand" (while a fullscreen window shows HDR); the screen
+#                                 # goes black for a moment as it switches
+# sdr_white = 203                 # cd/m² for SDR white in HDR (default: by the backlight)
 
 # Boards: windows live on boards. The current board is tiled on the canvas; every
 # board has a live preview in the cover-flow board rail beside it, under the menu
