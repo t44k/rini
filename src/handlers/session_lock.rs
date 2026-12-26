@@ -1,4 +1,5 @@
 use smithay::output::Output;
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::utils::Size;
 use smithay::wayland::session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker};
@@ -44,6 +45,22 @@ impl SessionLockHandler for State {
             os.lock_surface = None;
         }
         lb.unlocked_by_user();
+        lb.queue_redraw_all();
+        lb.refresh_focus();
+    }
+
+    fn lock_destroyed(&mut self, _lock: &ExtSessionLockV1) {
+        // The locker went away before every output showed it locked: back to unlocked, dropping
+        // the pending confirmation. (Once confirmed, a dead locker leaves the screen locked.)
+        let lb = &mut self.rini;
+        if !matches!(lb.lock, LockState::Locking(_)) {
+            return;
+        }
+        tracing::info!("the locking client gave up before the lock was confirmed");
+        lb.lock = LockState::Unlocked;
+        for os in &mut lb.outputs {
+            os.lock_surface = None;
+        }
         lb.queue_redraw_all();
         lb.refresh_focus();
     }

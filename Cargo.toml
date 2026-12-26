@@ -37,11 +37,11 @@ zeroize = "1"
 
 [dependencies.smithay-drm-extras]
 git = "https://github.com/Smithay/smithay"
-rev = "46643d2"
+rev = "907cdaa7"
 
 [dependencies.smithay]
 git = "https://github.com/Smithay/smithay"
-rev = "46643d2"
+rev = "907cdaa7"
 default-features = false
 features = [
     "backend_drm",
